@@ -154,6 +154,9 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("work24.go.kr", "referral"): "HRD Net",
 }
 
+# 출처가 이 문자열로 시작하면 '직접 지원'으로 분류 (네이버 로그인 페이지 경유 신청, 예: nid.naver.com)
+NAVER_LOGIN_SOURCE_PREFIX = "nid.naver.com"
+
 # 구글 SA로 분류하는 캠페인명 패턴 (_sa 토큰, B2B 교육, 리서처 abroad·exact 키워드 캠페인)
 GOOGLE_SA_RE = re.compile(r"(^|_)sa($|_)|b2b_education|abroad|exact", re.IGNORECASE)
 
@@ -247,6 +250,9 @@ def classify_channel(source, medium, campaign):
         if GOOGLE_SA_RE.search(campaign or ""):
             return "구글 SA"
         return None
+    if (source or "").lower().startswith(NAVER_LOGIN_SOURCE_PREFIX):
+        # 네이버 로그인 페이지를 거쳐 들어온 신청은 원래 유입 경로를 알 수 없어 '직접 지원'으로 봄
+        return "직접 지원"
     return CHANNEL_BY_SOURCE_MEDIUM.get((source, medium)) or CHANNEL_BY_SOURCE_MEDIUM.get((source, None))
 
 

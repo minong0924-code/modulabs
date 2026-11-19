@@ -112,6 +112,11 @@ class ChatGptChannelTest(unittest.TestCase):
         self.assertEqual(s.classify_channel("ChatGPT", "da", "aiintelligence3rd_agentdata_image_261102"), "ChatGPT DA")
         self.assertEqual(s.classify_channel("chatgpt", "DA", ""), "ChatGPT DA")
 
+    def test_naver_login_source_is_direct(self):
+        """출처가 nid.naver.com으로 시작하면(네이버 로그인 경유) '직접 지원'으로 분류한다"""
+        self.assertEqual(s.classify_channel("nid.naver.com", "referral", "(referral)"), "직접 지원")
+        self.assertEqual(s.classify_channel("NID.NAVER.COM", "referral", ""), "직접 지원")
+
     def test_chatgpt_organic_keeps_llm_channel(self):
         """기존 자연 유입(chatgpt.com)은 기존 'LLM' 채널을 유지한다"""
         self.assertEqual(s.classify_channel("chatgpt.com", "referral", ""), "LLM(GPT, 퍼플렉시티 등)")
