@@ -5,7 +5,8 @@ import re
 
 import pandas as pd
 from datetime import datetime
-from .sheets_client import get_sheet_data, get_sheets_client
+from gspread.exceptions import WorksheetNotFound
+from .sheets_client import get_sheet_data, get_worksheet_handle
 from .config import FUNNEL_COLS, FUNNEL_LABELS, REQUIRED_COLUMNS
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ def load_applicants(sheet_id: str, sheet_name: str, header_row: int = 4) -> pd.D
     cols_to_keep = [col for col in REQUIRED_COLUMNS if col in df.columns]
     df = df[cols_to_keep]
 
-    # "수강료 결제" 컬럼이 없으면 빈 컬럼으로 생성 (프라이빗AI 등에서 사용)
+    # "수강료 결제" 컬럼이 없으면 빈 컬럼으로 생성 (LLM 엔지니어 등에서 사용)
     if "수강료 결제" not in df.columns:
         df["수강료 결제"] = ""
 
@@ -58,10 +59,10 @@ def load_apply_raw(sheet_id: str) -> pd.DataFrame:
     if not sheet_id or not sheet_id.strip():
         return empty
     try:
-        book = get_sheets_client().open_by_key(sheet_id)
-        if APPLY_RAW_TAB not in [ws.title for ws in book.worksheets()]:
-            return empty
-        values = book.worksheet(APPLY_RAW_TAB).get_all_values()[APPLY_RAW_HEADER_ROWS:]
+        worksheet = get_worksheet_handle(sheet_id, APPLY_RAW_TAB)
+        values = worksheet.get_all_values()[APPLY_RAW_HEADER_ROWS:]
+    except WorksheetNotFound:  # 탭이 없는 과정·기수는 동일인 판정을 건너뜁니다
+        return empty
     except Exception as error:  # 네트워크·권한 오류 시 동일인 판정 없이 진행합니다
         logger.warning("지원서 RAW 탭을 읽지 못해 동일인 판정을 건너뜁니다: %s", error)
         return empty

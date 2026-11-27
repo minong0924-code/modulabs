@@ -69,7 +69,7 @@ COURSES = {
         }
     },
     "private_ai": {
-        "name": "프라이빗AI",
+        "name": "LLM 엔지니어",
         "type": "unemployed",
         "cohorts": {
             1: {
@@ -196,7 +196,7 @@ COURSE_MAPPING = {
     "EGIGAE": "planning_dev",
     "AI-DATA": "ai_data_intel",
     "AI-AGENT": "ai_agent",
-    "PRIVATE-AI": "private_ai",
+    "LLM-ENGR": "private_ai",  # 구 PRIVATE-AI (LLM 엔지니어 과정으로 변경)
 }
 
 # 미매핑 과정 코드 (시트가 아직 없거나 준비 중)
@@ -224,7 +224,7 @@ COHORT_SETTINGS = {
     ("ai_agent", 4): {"target_kind": "최종합격", "target_count": 30, "budget": 40_000_000},
     ("ai_data_intel", 3): {"target_kind": "최종합격", "target_count": 20, "budget": 40_000_000},
     ("ai_researcher", 20): {"target_kind": "최종합격", "target_count": 15, "budget": 40_000_000},
-    ("private_ai", 2): {"target_kind": "최종합격", "target_count": 20, "budget": 40_000_000},   # 'LLM 엔지니어 2기'로 가정한 프라이빗AI 2기
+    ("private_ai", 2): {"target_kind": "최종합격", "target_count": 20, "budget": 40_000_000},   # LLM 엔지니어 2기 (구 프라이빗AI 2기)
     ("data_analysis", 10): {"target_kind": "최종합격", "target_count": 45, "budget": 10_000_000},
 }
 
@@ -261,7 +261,7 @@ LANDING_DROP_PT = 5.0             # 지원서 랜딩→제출 전환율 하락�
 ACTION_LOG_SHEET_ID = ""
 ACTION_LOG_SHEET_NAME = "마케팅 액션 로그"
 
-# 2.2 시트 '유입 채널' 원문 -> 매체 그룹. 여기 없는 값은 '미분류'로 집계됩니다.
+# 2.2 시트 '유입 채널' 원문 -> 매체 그룹. 여기 없는 값은 '기타(유입경로 확인X)'로 집계됩니다.
 # '네이버 브검'(네이버 브랜드검색 광고)은 네이버 SA와 분리한 별도 그룹입니다.
 CHANNEL_GROUP_MAP = {
     "메타": "메타",
@@ -289,7 +289,7 @@ CHANNEL_GROUP_MAP = {
     "타 과정에서 이관": "이관",
     "지난 기수에서 이관": "이관",
     "이전기수에서 이관": "이관",
-    "기타(유입경로 확인X)": "미분류",
+    "기타(유입경로 확인X)": "기타(유입경로 확인X)",
 }
 
 # '구글 검색(오가닉)'·'네이버 검색(오가닉)'은 검색엔진에서 들어온 자연 유입이라 유료 그룹이 아닙니다.

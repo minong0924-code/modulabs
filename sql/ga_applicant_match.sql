@@ -15,7 +15,7 @@ WITH internal_db AS (
   FROM `modulabs-ga-workspace.Modulabs_internal_DB.KDT_Daily_Apply`
   WHERE name IS NOT NULL
     AND DATE(CAST(submitted_at AS TIMESTAMP)) = @target_date
-    AND course IN ('AI-AGENT','AI-DATA','PRIVATE-AI','RESEARCH','EGIGAE','EDATA','ELLM','ENGR')
+    AND course IN ('AI-AGENT','AI-DATA','LLM-ENGR','RESEARCH','EGIGAE','EDATA','ELLM','ENGR')
 ),
 all_traffic_info AS (
   SELECT
@@ -54,7 +54,7 @@ ga_events AS (
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ellm%' THEN 'ELLM'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-data%' THEN 'AI-DATA'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-agent%' THEN 'AI-AGENT'
-        WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/private-ai%' THEN 'PRIVATE-AI'
+        WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/llm-engr%' THEN 'LLM-ENGR'
         ELSE 'ETC'
       END AS match_course_code,
       -- 화면 표시용 카테고리
@@ -66,7 +66,7 @@ ga_events AS (
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ellm%' THEN '재직자 LLM'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-data%' THEN 'AI데이터'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-agent%' THEN 'AI에이전트'
-        WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/private-ai%' THEN 'PRIVATE-AI'
+        WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/llm-engr%' THEN 'LLM-ENGR'
         ELSE '기타'
       END AS page_category
     FROM `modulabs-ga-workspace.analytics_373566527.events_*`

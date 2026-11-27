@@ -9,7 +9,7 @@ from google.cloud import bigquery
 from gspread.utils import rowcol_to_a1
 from src.config import COURSES
 
-PATHS = {"ai_agent": ["/ai-agent"], "ai_data_intel": ["/ai-data"], "private_ai": ["/private-ai", "/llm"],
+PATHS = {"ai_agent": ["/ai-agent"], "ai_data_intel": ["/ai-data"], "private_ai": ["/llm-engr"],
          "data_analysis": ["/edata"], "planning_dev": ["/egigae", "/vibecoding"], "ai_researcher": ["/airesearcher", "/research"]}
 # 대행사 raw 캠페인 이름으로 과정 구분
 RAW_KEYS = {"ai_agent": ["에이전트", "agent"], "ai_data_intel": ["인텔리전스", "intelligence"], "private_ai": ["프라이빗", "private"],

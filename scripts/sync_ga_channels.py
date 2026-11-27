@@ -106,6 +106,14 @@ BIRTH_CONFIRMED_MISSING = {
     ("private_ai", 2, "임현우"),
 }
 
+# 자동 반영을 막을 신청 건 (동일인 정리 등 사람이 직접 관리). 키: (과정 id, 이름, 신청일)
+# 해당 건은 2.2 시트에 값을 쓰지 않고, 명단 대조로 사유 '이관'을 적지 않으며, 2.3 이관도 반영하지 않습니다.
+# 기수 구분 없이 과정 전체에 적용합니다 (1기·2기 시트 모두 대상).
+# LLM 엔지니어(구 프라이빗AI) 김형섭 11/11 건은 11/19 신청과 동일인이라 자동 반영에서 제외합니다.
+MANUAL_HOLD_APPLICANTS = {
+    ("private_ai", "김형섭", dt.date(2026, 11, 11)),
+}
+
 # 기본 정보는 GA와 무관하게 기록, 유입 정보는 GA 데이터가 준비된 날짜만 기록
 BASE_FIELDS = {"date", "name", "age"}
 GA_FIELDS = {"channel", "material", "campaign", "note"}
@@ -136,6 +144,7 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("kauth.kakao.com", "referral"): "직접 지원",
     ("apply.aiffel.io", "referral"): "직접 지원",
     ("member.modulabs.co.kr", "referral"): "직접 지원",
+    ("modulabs.co.kr", "referral"): "직접 지원",
     ("community", "board_all"): "커뮤니티/버티컬",
     # 재직자 과정은 build_updates에서 '모두연 홈페이지'로 바꿈
     ("modulabs", "board_all"): "모두연 배너",
@@ -146,6 +155,7 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("stibee", None): "모두/광고레터",
     ("solapi", None): "마수동 문자",
     ("youtube", "shorts_all"): "기타(유가)",
+    ("youtube", "video_all"): "기타(유가)",
     ("instagram", "shorts_all"): "기타(유가)",
     ("instagram", "board_all"): "기타(유가)",
     ("naver", "blog_all"): "기타(유가)",
@@ -305,7 +315,7 @@ COURSE_CAMPAIGN_KEYWORDS = {
     "ai_researcher": ("airesearcher", "alresearcher"),
     "data_analysis": ("edata",),
     "ai_agent": ("aiagent",),
-    "private_ai": ("privateai",),
+    "private_ai": ("llmengr", "privateai"),  # 신규 캠페인명(llmengr) 우선, 기존 캠페인명(privateai)도 유지
     "ai_data_intel": ("aiintelligence",),
 }
 
@@ -610,6 +620,20 @@ def find_transfer_candidates(sheet_values, header_row):
 # 사업팀 검토 시트(2.3)의 탭 이름. 서류·인터뷰 단계 이관 여부를 사업팀이 직접 기록하는 곳입니다 (수정 금지 탭, 읽기만 함)
 REVIEW_TAB = "2.3 사업팀 시트(수정 금지)"
 REVIEW_HEADER_SEARCH_ROWS = 10  # 2.3 탭 헤더 행을 찾을 상단 행 수
+
+
+def is_manual_hold(course_id, name, date):
+    """자동 반영 보류 대상(사람이 직접 관리하는 신청 건)인지 확인합니다.
+
+    Args:
+        course_id: 과정 ID (예: 'private_ai')
+        name: 신청자 이름 (공백 제거된 값)
+        date: 신청일 (datetime.date)
+
+    Returns:
+        MANUAL_HOLD_APPLICANTS에 등록된 건이면 True
+    """
+    return (course_id, name, date) in MANUAL_HOLD_APPLICANTS
 
 
 def find_review_transfers(review_values):
@@ -1164,6 +1188,9 @@ def main():
         # 테스트 번호 신청은 기록하지 않되, 시트 행을 '이관'으로 잘못 표시하지 않도록 DB 키에는 남김
         test_keys = {(p["name"].strip(), p["date"]) for p in people if p["is_test_phone"]}
         people = [p for p in people if not p["is_test_phone"]]
+        # 자동 반영 보류 건은 PG에 있어도 기록하지 않음. 명단에서 빠진 것으로 보고 '이관' 표시하지 않도록 DB 키에 남김
+        hold_keys = {(name, date) for (hold_course, name, date) in MANUAL_HOLD_APPLICANTS if hold_course == course_id}
+        people = [p for p in people if (p["name"].strip(), p["date"]) not in hold_keys]
         rows = []
         for person in people:
             name = person["name"].strip()
@@ -1180,7 +1207,7 @@ def main():
                 })
             if needs_birth_check(course_id, semester, name, person["applicant_birth"]):
                 human_check.append(f"[생년월일 없음] {label} {person['date']} {name}: 연령대 공란 (PG 생년월일 입력 필요)")
-        db_keys = {(row["name"].strip(), parse_date(row["db_submitted_at"])) for row in rows} | test_keys
+        db_keys = {(row["name"].strip(), parse_date(row["db_submitted_at"])) for row in rows} | test_keys | hold_keys
 
         try:
             worksheet = gs_client.open_by_key(cohort["sheet_id"]).worksheet(cohort["sheet_name"])
@@ -1256,7 +1283,9 @@ def main():
                 logger.exception("[%s] 사업팀 시트 읽기 실패", label)
                 human_check.append(f"[이관 반영 확인 실패] {label}: 사업팀 시트 읽기 실패로 2.2 사유 반영을 확인하지 못했습니다")
                 continue
-            review_transfers = find_review_transfers(review_values)
+            # 자동 반영 보류 건은 2.3 이관이 있어도 2.2 사유 칸을 바꾸지 않음
+            review_transfers = [t for t in find_review_transfers(review_values)
+                                if not is_manual_hold(course_id, t["name"], t["apply_date"])]
             updates, notes, marked, format_src, appended_rows = build_review_transfer_updates(
                 values, cohort["header_row"], review_transfers, only_names)
             human_check.extend(notes)

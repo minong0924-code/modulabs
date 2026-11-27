@@ -55,7 +55,7 @@ WHERE p.name IS NOT NULL
   AND p.birth IS NOT NULL
   AND p.submitted_at >= '2026-01-01'
   AND (p.submitted_at AT TIME ZONE 'Asia/Seoul')::date < (now() AT TIME ZONE 'Asia/Seoul')::date
-  AND p.course IN ('ENGR','RESEARCH','EDATA','ELLM','EGIGAE','AI-DATA','AI-AGENT','PRIVATE-AI')
+  AND p.course IN ('ENGR','RESEARCH','EDATA','ELLM','EGIGAE','AI-DATA','AI-AGENT','LLM-ENGR')
 ORDER BY p.submitted_at ASC
 """
 

@@ -149,6 +149,33 @@ class BirthCheckTest(unittest.TestCase):
         self.assertTrue(s.needs_birth_check("private_ai", 1, "임현우", None))
 
 
+class ManualHoldTest(unittest.TestCase):
+    """자동 반영 보류 신청 건(동일인 정리) 판정 테스트"""
+
+    def test_held_applicant_is_excluded(self):
+        """LLM 엔지니어(구 프라이빗AI) 김형섭 11/11 건은 자동 반영 보류 대상이다"""
+        self.assertTrue(s.is_manual_hold("private_ai", "김형섭", dt.date(2026, 11, 11)))
+
+    def test_same_name_other_date_is_not_held(self):
+        """같은 이름이라도 11/19 건은 보류 대상이 아니다 (정상 자동 반영)"""
+        self.assertFalse(s.is_manual_hold("private_ai", "김형섭", dt.date(2026, 11, 19)))
+
+    def test_same_name_other_course_is_not_held(self):
+        """다른 과정의 같은 이름·날짜 건은 보류 대상이 아니다"""
+        self.assertFalse(s.is_manual_hold("ai_data_intel", "김형섭", dt.date(2026, 11, 11)))
+
+    def test_held_row_is_not_marked_transfer_when_missing_from_pg(self):
+        """PG 명단에서 빠진 보류 건은 DB 키에 포함돼 사유 '이관'으로 표시되지 않는다"""
+        sheet = _sheet(("김형섭", "2026.11.11 10:00", ""))
+        db_keys = {("김형섭", dt.date(2026, 11, 11))}  # 보류 키가 db_keys에 들어가는 경우를 재현
+        updates, _, _, _, _, transferred = s.build_updates(
+            sheet, 1, [], db_keys=db_keys,
+            check_start=dt.date(2026, 10, 28), check_end=dt.date(2026, 11, 30),
+        )
+        self.assertEqual(transferred, [])
+        self.assertEqual(updates, [])
+
+
 class ReviewTransferTest(unittest.TestCase):
     """2.3 사업팀 시트의 이관을 2.2 사유 칸에 반영하는 로직 테스트"""
 

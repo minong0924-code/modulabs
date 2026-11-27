@@ -40,10 +40,10 @@ class ChannelReasonClassificationTest(unittest.TestCase):
         self.assertEqual(m.classify_channel("네이버 SA"), "네이버 SA")
         self.assertEqual(m.classify_channel("직접 지원"), "직접 지원")
         self.assertEqual(m.classify_channel("타 과정에서 이관"), "이관")
-        self.assertEqual(m.classify_channel("기타(유입경로 확인X)"), "미분류")
-        self.assertEqual(m.classify_channel("새로운 값"), "미분류")
-        self.assertEqual(m.classify_channel(""), "미분류")
-        self.assertEqual(m.classify_channel(None), "미분류")
+        self.assertEqual(m.classify_channel("기타(유입경로 확인X)"), "기타(유입경로 확인X)")
+        self.assertEqual(m.classify_channel("새로운 값"), "기타(유입경로 확인X)")
+        self.assertEqual(m.classify_channel(""), "기타(유입경로 확인X)")
+        self.assertEqual(m.classify_channel(None), "기타(유입경로 확인X)")
 
 
 class StageClassificationTest(unittest.TestCase):
