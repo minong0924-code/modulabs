@@ -195,8 +195,11 @@ def prepare_applicants(df: pd.DataFrame) -> pd.DataFrame:
     later_evidence = interview.ne("") | (final == "O") | (paid == "O")
     out["누적_서류통과"] = (doc == "O") | ((doc != "X") & later_evidence)
     out["누적_인터뷰통과"] = (interview == "O") | (final == "O") | (paid == "O")
-    out["누적_최종합격"] = (final == "O") | (paid == "O")
-    out["누적_등록"] = paid == "O"
+    # 타 과정으로 옮겨 간 사람(사유 '이관' + '타 과정으로 이관' 기재)은 이 과정의 최종 합격·등록으로 세지 않습니다.
+    # 최종 입학 후 이관한 경우에도 이 과정 기준으로는 최종 합격이 아니기 때문입니다.
+    moved_out = (out["현재단계"] == STAGE_TRANSFERRED) & (out["타 과정으로 이관"].map(mark) != "")
+    out["누적_최종합격"] = ((final == "O") | (paid == "O")) & ~moved_out
+    out["누적_등록"] = (paid == "O") & ~moved_out
 
     # 서류·인터뷰 결과가 판정된 인원 (통과율 분모)
     out["서류결과확정"] = out["누적_서류통과"] | (doc == "X")

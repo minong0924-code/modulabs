@@ -441,6 +441,21 @@ class TransferSummaryTest(unittest.TestCase):
         self.assertEqual(s["서류결과확정"], 3)   # a 합격, b 최종 이상(서류 통과로 봄), c 탈락 모두 판정 인원
 
 
+class TransferOutFinalAdmissionTest(unittest.TestCase):
+    """타 과정으로 이관 나간 사람은 최종 입학 표기가 있어도 이 과정의 최종 합격으로 세지 않는다"""
+
+    def test_transferred_out_is_not_final_admitted(self):
+        apps = _apps([
+            _row(**{"신청자 이름": "김형섭", "유입 채널": "구글 SA", "서류 합격": "O", "인터뷰 합격": "O",
+                    "최종 입학": "O", "수강포기": "수강포기", "사유": "이관", "타 과정으로 이관": "LLM 엔지니어 2기"}),
+            _row(**{"신청자 이름": "정상", "유입 채널": "메타", "서류 합격": "O", "인터뷰 합격": "O", "최종 입학": "O"}),
+        ])
+        row = apps.set_index("신청자 이름").loc["김형섭"]
+        self.assertEqual(row["현재단계"], m.STAGE_TRANSFERRED)
+        self.assertFalse(row["누적_최종합격"])
+        self.assertEqual(m.summarize_applicants(apps)["최종합격_누적"], 1)
+
+
 class PreApplicationFlagTest(unittest.TestCase):
     """사전신청 표시: 그룹 미팅일 기준 또는 유입 채널에 사전신청이 있으면 표시"""
 

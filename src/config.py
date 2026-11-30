@@ -221,10 +221,12 @@ DEFAULT_COHORT_SETTING = {
 # 예시: {("ai_agent", 2): {"target_kind": "지원", "target_count": 300, "recruit_end": "2026-08-20", "budget": 50_000_000}}
 # 목표 기준은 '최종합격' 인원입니다 (수강료 열이 없는 과정이 많아 등록 대신 최종 합격으로 집계). 모집 기간·예산은 확인 후 입력하세요.
 COHORT_SETTINGS = {
-    ("ai_agent", 4): {"target_kind": "최종합격", "target_count": 30, "budget": 40_000_000},
+    # 모집 연장: 2.1 시트 마지막 일자(2026-12-03)에 맞춰 마감일을 고정합니다
+    ("ai_agent", 4): {"target_kind": "최종합격", "target_count": 30, "recruit_end": "2026-12-03", "budget": 40_000_000},
     ("ai_data_intel", 3): {"target_kind": "최종합격", "target_count": 20, "budget": 40_000_000},
     ("ai_researcher", 20): {"target_kind": "최종합격", "target_count": 15, "budget": 40_000_000},
-    ("private_ai", 2): {"target_kind": "최종합격", "target_count": 20, "budget": 40_000_000},   # LLM 엔지니어 2기 (구 프라이빗AI 2기)
+    # 모집 연장: 2.1 시트 마지막 일자(2026-12-03)에 맞춰 마감일을 고정합니다
+    ("private_ai", 2): {"target_kind": "최종합격", "target_count": 20, "recruit_end": "2026-12-03", "budget": 40_000_000},   # LLM 엔지니어 2기 (구 프라이빗AI 2기)
     ("data_analysis", 10): {"target_kind": "최종합격", "target_count": 45, "budget": 10_000_000},
 }
 
