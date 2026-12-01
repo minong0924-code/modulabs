@@ -117,6 +117,10 @@ class ChatGptChannelTest(unittest.TestCase):
         self.assertEqual(s.classify_channel("nid.naver.com", "referral", "(referral)"), "직접 지원")
         self.assertEqual(s.classify_channel("NID.NAVER.COM", "referral", ""), "직접 지원")
 
+    def test_littly_is_modulabs_sns(self):
+        """출처 littly, 매체 etc_all은 '모두연 SNS'로 분류한다 (분류표에 없어 빈 값이 되던 문제 수정)"""
+        self.assertEqual(s.classify_channel("littly", "etc_all", "kdt_26_1q"), "모두연 SNS")
+
     def test_chatgpt_organic_keeps_llm_channel(self):
         """기존 자연 유입(chatgpt.com)은 기존 'LLM' 채널을 유지한다"""
         self.assertEqual(s.classify_channel("chatgpt.com", "referral", ""), "LLM(GPT, 퍼플렉시티 등)")

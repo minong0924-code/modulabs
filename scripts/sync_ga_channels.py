@@ -159,6 +159,8 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("instagram", "shorts_all"): "기타(유가)",
     ("instagram", "board_all"): "기타(유가)",
     ("naver", "blog_all"): "기타(유가)",
+    # 모두연 SNS 유입 (GA 출처 littly, 매체 etc_all)
+    ("littly", "etc_all"): "모두연 SNS",
     ("etc", "board_all"): "HRD Net",
     ("goyong24", "referral"): "HRD Net",
     ("work24.go.kr", "referral"): "HRD Net",
