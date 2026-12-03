@@ -1233,7 +1233,9 @@ def collect_review_links(gs_client, pg_index):
 
 
 # 과정ID → PG 과정 코드 역매핑 (이관 출발 과정의 GA 조회에 사용)
-COURSE_CODE_BY_ID = {course_id: code for code, course_id in COURSE_MAPPING.items()}
+COURSE_CODE_BY_ID = {}
+for _code, _course_id in COURSE_MAPPING.items():
+    COURSE_CODE_BY_ID.setdefault(_course_id, _code)  # 같은 과정에 코드가 여럿이면 먼저 적힌 코드(현행 코드)를 씀
 
 
 def fetch_origin_match(bq_client, name, apply_date, origin_code):

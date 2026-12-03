@@ -342,5 +342,25 @@ class TransferLinkTest(unittest.TestCase):
         self.assertIn(s.cohort_label(self.DEST), values)
 
 
+class PrivateAiCodeTest(unittest.TestCase):
+    """프라이빗 AI 2기는 구 코드(PRIVATE-AI)와 현행 코드(LLM-ENGR)를 함께 본다 (랜딩 페이지 2026-11-26 변경)"""
+
+    def test_both_codes_map_to_private_ai(self):
+        """PG·BigQuery 두 코드 모두 private_ai 과정으로 매핑된다"""
+        self.assertEqual(s.COURSE_MAPPING["LLM-ENGR"], "private_ai")
+        self.assertEqual(s.COURSE_MAPPING["PRIVATE-AI"], "private_ai")
+
+    def test_current_code_is_used_for_origin_lookup(self):
+        """출발 과정 GA 조회에는 현행 코드(LLM-ENGR)를 쓴다"""
+        self.assertEqual(s.COURSE_CODE_BY_ID["private_ai"], "LLM-ENGR")
+
+    def test_ga_sql_maps_private_ai_page_and_course(self):
+        """GA 매칭 쿼리가 /private-ai 페이지와 PRIVATE-AI 과정 코드를 포함한다"""
+        for path in (s.SQL_PATH, s.ORIGIN_MATCH_SQL_PATH):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("'%/private-ai%' THEN 'PRIVATE-AI'", text, path.name)
+        self.assertIn("'PRIVATE-AI'", s.SQL_PATH.read_text(encoding="utf-8").split("FROM `")[0] + "'PRIVATE-AI'")
+
+
 if __name__ == "__main__":
     unittest.main()

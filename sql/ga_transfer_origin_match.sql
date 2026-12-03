@@ -42,6 +42,7 @@ ga_origin_events AS (
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-data%' THEN 'AI-DATA'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-agent%' THEN 'AI-AGENT'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/llm-engr%' THEN 'LLM-ENGR'
+        WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/private-ai%' THEN 'PRIVATE-AI'
         ELSE 'ETC'
       END AS match_course_code
     FROM `modulabs-ga-workspace.analytics_373566527.events_*`

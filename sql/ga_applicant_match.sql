@@ -15,7 +15,7 @@ WITH internal_db AS (
   FROM `modulabs-ga-workspace.Modulabs_internal_DB.KDT_Daily_Apply`
   WHERE name IS NOT NULL
     AND DATE(CAST(submitted_at AS TIMESTAMP)) = @target_date
-    AND course IN ('AI-AGENT','AI-DATA','LLM-ENGR','RESEARCH','EGIGAE','EDATA','ELLM','ENGR')
+    AND course IN ('AI-AGENT','AI-DATA','LLM-ENGR','PRIVATE-AI','RESEARCH','EGIGAE','EDATA','ELLM','ENGR')
 ),
 all_traffic_info AS (
   SELECT
@@ -55,6 +55,7 @@ ga_events AS (
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-data%' THEN 'AI-DATA'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/ai-agent%' THEN 'AI-AGENT'
         WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/llm-engr%' THEN 'LLM-ENGR'
+        WHEN (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'page_location') LIKE '%/private-ai%' THEN 'PRIVATE-AI'
         ELSE 'ETC'
       END AS match_course_code,
       -- 화면 표시용 카테고리
