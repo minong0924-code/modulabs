@@ -692,7 +692,8 @@ def find_review_transfers(review_values):
     return found
 
 
-def build_review_transfer_updates(sheet_values, header_row, review_transfers, only_names=None, transfer_targets=None):
+def build_review_transfer_updates(sheet_values, header_row, review_transfers, only_names=None, transfer_targets=None,
+                                  label=""):
     """2.3에서 이관된 신청자를 2.2 시트에 반영할 셀 업데이트를 만듭니다.
 
     - 2.2에 같은 (이름, 일자) 행이 있으면 사유 칸이 비어 있을 때만 '이관'을 씁니다.
@@ -708,6 +709,7 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
         review_transfers: find_review_transfers 결과 목록
         only_names: 이 이름들만 처리 (None이면 전체)
         transfer_targets: {(이름, 일자): 이관 도착 과정 이름} dict (없으면 과정 칸은 건드리지 않음)
+        label: 확인 목록 문구에 붙일 과정·기수 이름 (예: data_analysis 10기). 메일에서 과정을 알아볼 수 있게 함
 
     Returns:
         (updates, notes, marked, format_src, appended_rows): batch_update용 dict 목록, 확인 목록 문구 목록,
@@ -739,6 +741,8 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
     appended_rows = []
     appended = set()
 
+    # 확인 목록 문구 앞에 과정·기수를 붙여 메일에서 어느 과정인지 바로 보이게 함
+    prefix = f"{label} " if label else ""
     updates, notes, marked = [], [], []
     for item in review_transfers:
         name, date = item["name"], item["apply_date"]
@@ -760,7 +764,7 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
             next_row += 1
             continue
         if len(row_nos) != 1:
-            notes.append(f"[이관 반영 확인] 2.3 이관 {name} {date}: 2.2 시트 매칭 {len(row_nos)}건 - 수동 확인 필요")
+            notes.append(f"[이관 반영 확인] {prefix}2.3 이관 {name} {date}: 2.2 시트 매칭 {len(row_nos)}건 - 수동 확인 필요")
             continue
         row_no = row_nos[0]
         row = sheet_values[row_no - 1]
@@ -771,7 +775,7 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
                 updates.append({"range": rowcol_to_a1(row_no, course_col + 1), "values": [[target]]})
             continue
         if reason:
-            notes.append(f"[사유 충돌] 2.3 이관 {name} {date}: 2.2 {row_no}행 사유 '{reason}' 유지 (이관 표시 안 함 - 확인 필요)")
+            notes.append(f"[사유 충돌] {prefix}2.3 이관 {name} {date}: 2.2 {row_no}행 사유 '{reason}' 유지 (이관 표시 안 함 - 확인 필요)")
             continue
         if target and course_col is not None and not cell(row, course_col):
             updates.append({"range": rowcol_to_a1(row_no, course_col + 1), "values": [[target]]})
@@ -1522,7 +1526,7 @@ def main():
             review_transfers = [t for t in find_review_transfers(review_values)
                                 if not is_manual_hold(course_id, t["name"], t["apply_date"])]
             updates, notes, marked, format_src, appended_rows = build_review_transfer_updates(
-                values, cohort["header_row"], review_transfers, only_names, transfer_targets)
+                values, cohort["header_row"], review_transfers, only_names, transfer_targets, label=label)
             human_check.extend(notes)
             if args.apply and updates:
                 try:

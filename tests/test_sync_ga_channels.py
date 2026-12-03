@@ -235,6 +235,15 @@ class ReviewTransferTest(unittest.TestCase):
         self.assertEqual(marked, [])
         self.assertTrue(any("사유 충돌" in n for n in notes))
 
+    def test_reason_conflict_note_includes_course_label(self):
+        """사유 충돌 확인 문구에 과정·기수 이름이 들어가 메일에서 어느 과정인지 알 수 있다"""
+        sheet = _sheet(("최낙영", "2026-10-18", "단순변심"))
+        transfers = [{"name": "최낙영", "apply_date": dt.date(2026, 10, 18)}]
+        _u, notes, _m, _f, _a = s.build_review_transfer_updates(
+            sheet, 1, transfers, label="data_analysis 10기")
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("[사유 충돌] data_analysis 10기 2.3 이관 최낙영"))
+
     def test_appends_row_when_missing_in_2_2(self):
         """2.2에 행이 없으면 시트 맨 아래(마지막 데이터 다음 행)에 일자·이름·사유 '이관' 행을 추가한다"""
         sheet = _sheet(("다른사람", "2026-10-18", ""))
