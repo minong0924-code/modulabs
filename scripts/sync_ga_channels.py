@@ -58,6 +58,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("sync_ga_channels")
 
 SQL_PATH = PROJECT_ROOT / "sql" / "ga_applicant_match.sql"
+# 이관 나간 과정의 GA 유입 정보를 찾는 쿼리 (이관 누락 인원 유입 경로 보정용)
+ORIGIN_MATCH_SQL_PATH = PROJECT_ROOT / "sql" / "ga_transfer_origin_match.sql"
 BQ_PROJECT = "modulabs-ga-workspace"
 KST = dt.timezone(dt.timedelta(hours=9))
 
@@ -88,6 +90,12 @@ TRANSFER_REASON = "이관"
 
 # 2.2 신청현황 시트의 이관 과정 열 제목 후보 (이관 인원 확인 목록 판단에 사용, 시트마다 표기가 다를 수 있어 여러 개 허용)
 TRANSFER_COURSE_HEADERS = ("타 과정으로 이관", "타 과정/타 기수 이관")
+
+# 2.3 사업팀 시트의 날짜 열 제목 후보 (시트마다 '일자' 또는 '지원일자'로 적혀 있음)
+REVIEW_DATE_HEADERS = ("일자", "지원일자")
+
+# 다른 과정에서 이관 입과한 신청자의 2.2 유입 채널 값 (config.CHANNEL_GROUP_MAP에서 '이관' 그룹으로 집계)
+TRANSFER_IN_CHANNEL = "타 과정에서 이관"
 
 # 이 날짜 이전 신청자는 기록하지 않음 (기존 시트 데이터 보호, 신규 신청분부터 반영)
 APPLY_START_DATE = dt.date(2026, 10, 28)
@@ -158,7 +166,8 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("youtube", "video_all"): "기타(유가)",
     ("instagram", "shorts_all"): "기타(유가)",
     ("instagram", "board_all"): "기타(유가)",
-    ("naver", "blog_all"): "기타(유가)",
+    # 모두연 네이버 블로그 유입은 자사·커뮤니티로 집계 (config.CHANNEL_GROUP_MAP에서 그룹 지정)
+    ("naver", "blog_all"): "블로그(네이버, 모두연)",
     # 모두연 SNS 유입 (GA 출처 littly, 매체 etc_all)
     ("littly", "etc_all"): "모두연 SNS",
     ("etc", "board_all"): "HRD Net",
@@ -653,15 +662,16 @@ def find_review_transfers(review_values):
     header_idx = None
     for idx, row in enumerate(review_values[:REVIEW_HEADER_SEARCH_ROWS]):
         names = [h.strip() for h in row]
-        if "이름" in names and "일자" in names:
+        if "이름" in names and any(title in names for title in REVIEW_DATE_HEADERS):
             header_idx = idx
             break
     if header_idx is None:
+        logger.warning("2.3 탭에서 헤더(이름 + %s)를 찾지 못해 이관 목록을 비웁니다", REVIEW_DATE_HEADERS)
         return []
 
     headers = [h.strip() for h in review_values[header_idx]]
     name_col = headers.index("이름")
-    date_col = headers.index("일자")
+    date_col = next(headers.index(title) for title in REVIEW_DATE_HEADERS if title in headers)
     reason_cols = [i for i, h in enumerate(headers) if h == "사유"]
     flag_cols = [i for i, h in enumerate(headers) if h == "이관여부"]
 
@@ -682,13 +692,14 @@ def find_review_transfers(review_values):
     return found
 
 
-def build_review_transfer_updates(sheet_values, header_row, review_transfers, only_names=None):
+def build_review_transfer_updates(sheet_values, header_row, review_transfers, only_names=None, transfer_targets=None):
     """2.3에서 이관된 신청자를 2.2 시트에 반영할 셀 업데이트를 만듭니다.
 
     - 2.2에 같은 (이름, 일자) 행이 있으면 사유 칸이 비어 있을 때만 '이관'을 씁니다.
       이미 다른 사유(탈락 등)가 적혀 있으면 덮어쓰지 않고 확인 목록에 남깁니다.
     - 2.2에 행이 없으면 시트 맨 아래에 일자·이름·사유 '이관'으로 행을 추가합니다.
       PG에 신청 기록이 없는 2.3 전용 이관 건이 대상입니다. 나머지 칸은 비워 두고 확인 목록에 남깁니다.
+    - 이관 도착 과정(transfer_targets)을 알면 '타 과정으로 이관' 칸이 비어 있을 때만 과정 이름을 씁니다.
     날짜 범위 제한 없이 모든 이관 건을 대상으로 합니다.
 
     Args:
@@ -696,6 +707,7 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
         header_row: 2.2 헤더 행 번호 (1-based)
         review_transfers: find_review_transfers 결과 목록
         only_names: 이 이름들만 처리 (None이면 전체)
+        transfer_targets: {(이름, 일자): 이관 도착 과정 이름} dict (없으면 과정 칸은 건드리지 않음)
 
     Returns:
         (updates, notes, marked, format_src, appended_rows): batch_update용 dict 목록, 확인 목록 문구 목록,
@@ -708,6 +720,9 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
     if any(title not in headers for title in needed.values()):
         return [], [], [], None, []
     col_index = {key: headers.index(title) for key, title in needed.items()}
+    # 이관 과정 칸은 시트에 없을 수 있어 선택 사항
+    course_col = next((headers.index(h) for h in TRANSFER_COURSE_HEADERS if h in headers), None)
+    transfer_targets = transfer_targets or {}
 
     # (이름, 날짜) → 2.2 시트 행 번호 목록
     sheet_index = defaultdict(list)
@@ -729,6 +744,7 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
         name, date = item["name"], item["apply_date"]
         if only_names and name not in only_names:
             continue
+        target = transfer_targets.get((name, date))
         row_nos = sheet_index.get((name, date), [])
         if not row_nos:
             if (name, date) in appended:
@@ -737,6 +753,8 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
             new_values = {"date": format_date(date, date_sep), "name": name, "reason": TRANSFER_REASON}
             for key, value in new_values.items():
                 updates.append({"range": rowcol_to_a1(next_row, col_index[key] + 1), "values": [[value]]})
+            if target and course_col is not None:
+                updates.append({"range": rowcol_to_a1(next_row, course_col + 1), "values": [[target]]})
             appended_rows.append(next_row)
             marked.append({"name": name, "apply_date": date, "row": next_row, "appended": True})
             next_row += 1
@@ -745,20 +763,30 @@ def build_review_transfer_updates(sheet_values, header_row, review_transfers, on
             notes.append(f"[이관 반영 확인] 2.3 이관 {name} {date}: 2.2 시트 매칭 {len(row_nos)}건 - 수동 확인 필요")
             continue
         row_no = row_nos[0]
-        reason = cell(sheet_values[row_no - 1], col_index["reason"])
+        row = sheet_values[row_no - 1]
+        reason = cell(row, col_index["reason"])
         if reason == TRANSFER_REASON:
+            # 사유는 이미 이관이므로 도착 과정 칸만 비어 있으면 채움
+            if target and course_col is not None and not cell(row, course_col):
+                updates.append({"range": rowcol_to_a1(row_no, course_col + 1), "values": [[target]]})
             continue
         if reason:
             notes.append(f"[사유 충돌] 2.3 이관 {name} {date}: 2.2 {row_no}행 사유 '{reason}' 유지 (이관 표시 안 함 - 확인 필요)")
             continue
+        if target and course_col is not None and not cell(row, course_col):
+            updates.append({"range": rowcol_to_a1(row_no, course_col + 1), "values": [[target]]})
         updates.append({"range": rowcol_to_a1(row_no, col_index["reason"] + 1), "values": [[TRANSFER_REASON]]})
         marked.append({"name": name, "apply_date": date, "row": row_no, "appended": False})
     return updates, notes, marked, format_src, appended_rows
 
 
 def build_updates(sheet_values, header_row, matched_rows, skip_fields=frozenset(), auto_log=None, course_id=None,
-                  db_keys=None, check_start=None, check_end=None, only_names=None):
+                  db_keys=None, check_start=None, check_end=None, only_names=None,
+                  transfer_in=frozenset(), transfer_targets=None):
     """매칭 결과로 시트에 쓸 셀 업데이트 목록을 만듭니다.
+
+    transfer_in에 든 (이름, 일자)는 다른 과정에서 이관 입과한 건이라 유입 채널을 '타 과정에서 이관'으로 씁니다.
+    transfer_targets는 {(이름, 일자): 이관 도착 과정 이름}이며, 명단 대조로 '이관' 표시하는 행의 과정 칸을 채웁니다.
 
     db_keys가 주어지면 명단 대조도 합니다. 기간 안의 시트 행 중 DB에 없는 (이름, 신청일)은
     '사라진 신청자'로 보고 사유 칸에 '이관'을 적습니다. 행은 지우지 않으며, 사유가 이미 있으면 건드리지 않습니다.
@@ -794,6 +822,8 @@ def build_updates(sheet_values, header_row, matched_rows, skip_fields=frozenset(
             logger.warning("'%s' 컬럼이 없어 이 칸은 기록하지 않습니다.", title)
         else:
             raise ValueError(f"시트에 '{title}' 컬럼이 없습니다. {header_row}행 헤더: {headers}")
+    # 이관 과정 칸은 시트에 없을 수 있어 선택 사항
+    course_idx = next((headers.index(h) for h in TRANSFER_COURSE_HEADERS if h in headers), None)
 
     # (이름, 날짜) → 시트 행 번호 목록 인덱스
     sheet_index = defaultdict(list)
@@ -824,6 +854,9 @@ def build_updates(sheet_values, header_row, matched_rows, skip_fields=frozenset(
                 and COURSES[course_id]["type"] == "employed":
             # 모두연 홈페이지 유입은 재직자 과정에서만 '모두연 홈페이지', 나머지 과정은 '모두연 배너'
             channel = "모두연 홈페이지"
+        if (name, date) in transfer_in:
+            # 다른 과정에서 이관 입과한 신청자는 GA 출처와 무관하게 '타 과정에서 이관'으로 기록 (수동 입력값은 can_write_ga가 보호)
+            channel = TRANSFER_IN_CHANNEL
         material = None
         if (match["session_source"], match["session_medium"]) == ("twitter", "board_all") and course_id == "ai_data_intel":
             # 데이터 인텔리전스의 X(트위터) 게시물 유입은 '기타(유가)' 채널, 소재 및 키워드는 'X(dandan)'으로 기록
@@ -911,8 +944,13 @@ def build_updates(sheet_values, header_row, matched_rows, skip_fields=frozenset(
             if is_test_applicant(name) or (name, date) in db_keys:
                 continue
             reason_text = cell(row, col_index["reason"])
+            target = (transfer_targets or {}).get((name, date))
+            if target and course_idx is not None and reason_text in ("", TRANSFER_REASON) \
+                    and not cell(row, course_idx):
+                # 이관 도착 과정을 알면 과정 칸을 채움 (탈락 등 다른 사유가 있거나 이미 적힌 값은 건드리지 않음)
+                updates.append({"range": rowcol_to_a1(row_no, course_idx + 1), "values": [[target]]})
             if reason_text == TRANSFER_REASON:
-                # 이미 이관으로 표시된 행은 시트를 바꾸지 않음 (메일 확인 목록은 아래에서 따로 모음)
+                # 이미 이관으로 표시된 행은 사유를 바꾸지 않음 (메일 확인 목록은 아래에서 따로 모음)
                 continue
             if reason_text:
                 # 탈락·포기 등 사유가 이미 적힌 행은 덮어쓰지 않음
@@ -1127,6 +1165,175 @@ def needs_birth_check(course_id, semester, name, birth):
     return not birth and (course_id, semester, name) not in BIRTH_CONFIRMED_MISSING
 
 
+def cohort_label(course_cohort):
+    """(과정ID, 기수)를 사람이 읽는 과정 이름으로 바꿉니다. 예: ('ai_researcher', 20) → 'AI리서처 20기'
+
+    Args:
+        course_cohort: (과정ID, 기수) 튜플
+
+    Returns:
+        과정 이름과 기수를 합친 문자열 (과정 정보가 없으면 과정ID를 그대로 씀)
+    """
+    course_id, semester = course_cohort
+    name = COURSES.get(course_id, {}).get("name", course_id)
+    return f"{name} {semester}기"
+
+
+def build_transfer_links(origin_transfers, pg_index):
+    """2.3 이관 건마다 도착 과정(PG상 현재 신청 과정)을 찾습니다.
+
+    도착 과정이 정확히 하나일 때만 연결합니다. 없거나 여럿이면 자동으로 정하지 않고 과정 칸을 비워 둡니다.
+
+    Args:
+        origin_transfers: [((과정ID, 기수), {"name", "apply_date"})] 이관이 나간 과정 기준 목록
+        pg_index: {(이름, 신청일): {(과정ID, 기수), ...}} PG 명단의 신청 과정 색인
+
+    Returns:
+        (targets, transfer_in): targets는 {(이름, 신청일): 도착 과정 이름},
+        transfer_in은 {(과정ID, 기수): {(이름, 신청일), ...}} (도착 과정에서 이관 입과 채널을 쓸 건)
+    """
+    targets = {}
+    transfer_in = defaultdict(set)
+    for origin, item in origin_transfers:
+        key = (item["name"], item["apply_date"])
+        destinations = sorted(c for c in pg_index.get(key, set()) if c != origin)
+        if len(destinations) != 1:
+            continue
+        dest = destinations[0]
+        targets[key] = cohort_label(dest)
+        transfer_in[dest].add(key)
+    return targets, transfer_in
+
+
+def collect_review_links(gs_client, pg_index):
+    """모든 과정·기수의 2.3 사업팀 시트에서 이관 건을 모아 도착 과정을 연결합니다.
+
+    시트 읽기에 실패한 기수는 건너뜁니다 (이 실패는 아래 2.2 반영 단계에서 확인 목록에 남습니다).
+
+    Args:
+        gs_client: gspread 클라이언트
+        pg_index: build_transfer_links에 넘길 PG 신청 과정 색인
+
+    Returns:
+        build_transfer_links 결과 (targets, transfer_in)
+    """
+    origin_transfers = []
+    for course_id, course in COURSES.items():
+        for semester, cohort in sorted(course.get("cohorts", {}).items()):
+            try:
+                review_values = read_sheet_values_with_retry(gs_client, cohort, sheet_name=REVIEW_TAB)
+            except Exception:
+                logger.warning("[%s %s기] 2.3 이관 도착 과정 확인을 건너뜁니다", course_id, semester)
+                continue
+            for item in find_review_transfers(review_values):
+                if is_manual_hold(course_id, item["name"], item["apply_date"]):
+                    continue
+                origin_transfers.append(((course_id, semester), item))
+    return build_transfer_links(origin_transfers, pg_index)
+
+
+# 과정ID → PG 과정 코드 역매핑 (이관 출발 과정의 GA 조회에 사용)
+COURSE_CODE_BY_ID = {course_id: code for code, course_id in COURSE_MAPPING.items()}
+
+
+def fetch_origin_match(bq_client, name, apply_date, origin_code):
+    """이관 나간 과정(출발 과정)에서 한 신청의 GA 유입 정보를 찾습니다.
+
+    sql/ga_transfer_origin_match.sql을 씁니다. 신청 시각 ±10초 또는 uuid로 출발 과정 페이지의 Apply_step2 이벤트와 맞춥니다.
+
+    Args:
+        bq_client: bigquery.Client 객체
+        name: 신청자 이름
+        apply_date: 신청일 (datetime.date)
+        origin_code: 출발 과정 PG 코드 (예: 'AI-AGENT')
+
+    Returns:
+        build_updates에 넘길 매칭 결과 dict, 찾지 못하면 None
+    """
+    sql = ORIGIN_MATCH_SQL_PATH.read_text(encoding="utf-8")
+    job_config = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("target_date", "DATE", apply_date),
+        bigquery.ScalarQueryParameter("name", "STRING", name),
+        bigquery.ScalarQueryParameter("course_code", "STRING", origin_code),
+    ])
+    rows = [dict(row.items()) for row in bq_client.query(sql, job_config=job_config).result()]
+    if not rows:
+        return None
+    match = rows[0]
+    match.update({"name": name, "db_submitted_at": apply_date.isoformat(), "applicant_birth": None, "_ga_ready": True})
+    return match
+
+
+def fill_transfer_channels(bq_client, gs_client, apply):
+    """사유가 '이관'인데 유입 채널이 빈 2.2 행에, 출발 과정의 GA 유입 경로를 채웁니다.
+
+    2.3 사업팀 이관으로 새로 추가된 행처럼 유입 정보가 비어 있는 건이 대상입니다.
+    사람이 입력한 채널은 덮어쓰지 않습니다 (build_updates의 기존 보호 로직 사용).
+
+    Args:
+        bq_client: bigquery.Client 객체
+        gs_client: gspread 클라이언트
+        apply: True면 시트에 기록, False면 드라이런
+
+    Returns:
+        확인이 필요한 항목 문구 목록 (유입 경로를 찾지 못한 건)
+    """
+    notes = []
+    for course_id, course in COURSES.items():
+        origin_code = COURSE_CODE_BY_ID.get(course_id)
+        if origin_code is None:
+            continue
+        for semester, cohort in sorted(course.get("cohorts", {}).items()):
+            label = f"{course_id} {semester}기"
+            try:
+                values = read_sheet_values_with_retry(gs_client, cohort)
+                header_row = find_header_row(values, cohort["header_row"])
+                headers = [h.strip() for h in values[header_row - 1]]
+                if "사유" not in headers or "유입 채널" not in headers:
+                    continue
+                reason_col, channel_col = headers.index("사유"), headers.index("유입 채널")
+                name_col, date_col = headers.index("신청자 이름"), headers.index("일자")
+                targets = []
+                for row in values[header_row:]:
+                    name = cell(row, name_col)
+                    date = parse_date(cell(row, date_col))
+                    if name and date and cell(row, reason_col) == TRANSFER_REASON and not cell(row, channel_col):
+                        targets.append((name, date))
+            except Exception:
+                logger.exception("[%s] 이관 유입 경로 확인 중 시트 읽기 실패", label)
+                notes.append(f"[유입 경로 확인 실패] {label}: 시트 읽기 실패로 이관 유입 경로를 확인하지 못했습니다")
+                continue
+
+            matches = []
+            for name, date in targets:
+                if is_test_applicant(name):
+                    continue
+                match = fetch_origin_match(bq_client, name, date, origin_code)
+                if match is None:
+                    notes.append(f"[유입 경로 확인 필요] {label} {date} {name}: 출발 과정 GA 기록을 찾지 못함 (유입 채널 직접 입력 필요)")
+                    continue
+                matches.append(match)
+            if not matches:
+                continue
+
+            skip_fields = EMPLOYED_SKIP_FIELDS if COURSES[course_id]["type"] == "employed" else frozenset()
+            updates, _skipped, written, _fmt, _added, _transferred = build_updates(
+                values, cohort["header_row"], matches, skip_fields, None, course_id)
+            logger.info("[%s] 이관 유입 경로 %d건 확인, 기록 대상 셀 %d개", label, len(matches), len(updates))
+            for update in updates:
+                logger.info("  %s → %s", update["range"], update["values"][0][0])
+            if apply and updates:
+                try:
+                    worksheet = gs_client.open_by_key(cohort["sheet_id"]).worksheet(cohort["sheet_name"])
+                    worksheet.batch_update(updates, value_input_option="RAW")
+                    append_auto_log(bq_client, course_id, semester, written)
+                    logger.info("[%s] 이관 유입 경로 기록 완료", label)
+                except Exception:
+                    logger.exception("[%s] 이관 유입 경로 기록 실패", label)
+                    notes.append(f"[기록 실패] {label}: 이관 유입 경로 기록에 실패했습니다 (로그 확인 후 재실행 필요)")
+    return notes
+
+
 def main():
     """CLI 진입점: 기본 정보는 바로, 유입 정보는 GA가 준비된 날짜만 과정별 시트에 기록합니다."""
     parser = argparse.ArgumentParser(description="BigQuery 매칭 결과를 과정별 시트에 기록")
@@ -1134,6 +1341,8 @@ def main():
     parser.add_argument("--end", type=parse_cli_date, help="종료일 YYYY-MM-DD (기본: 어제 KST)")
     parser.add_argument("--apply", action="store_true", help="실제로 시트에 기록 (없으면 드라이런)")
     parser.add_argument("--only-names", default="", help="이 이름들만 반영 (쉼표로 구분, 수동 보정용)")
+    parser.add_argument("--fill-transfer-channels", action="store_true",
+                        help="이관 누락 인원의 유입 경로만 채우고 종료 (다른 시트 기록은 하지 않음)")
     args = parser.parse_args()
 
     yesterday = dt.datetime.now(KST).date() - dt.timedelta(days=1)
@@ -1153,6 +1362,14 @@ def main():
     gs_client = gspread.authorize(get_credentials(SHEETS_SCOPES))
     ensure_log_table(bq_client)
 
+    if args.fill_transfer_channels:
+        # 유입 경로만 채우는 단독 실행 (명단 기록·이관 표시는 하지 않음)
+        notes = fill_transfer_channels(bq_client, gs_client, args.apply)
+        logger.info("이관 유입 경로 확인 완료 (확인 필요 %d건)", len(notes))
+        for note in notes:
+            logger.warning(note)
+        return
+
     days = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
     ready = {day: ga_ready(bq_client, day) for day in days}
     auto_log = fetch_auto_log(bq_client)
@@ -1166,8 +1383,17 @@ def main():
         for row in rows:
             ga_by_key[(row["name"].strip(), parse_date(row["db_submitted_at"]), course_id, semester)] = row
 
+    all_pg = fetch_pg_applicants()
+    # 이름·신청일별 PG상 현재 과정 색인 (2.3 이관의 도착 과정 판단용, 명단 기간과 무관하게 전체 사용)
+    pg_index = defaultdict(set)
+    for person in all_pg:
+        course_id = COURSE_MAPPING.get(person["course"])
+        if course_id is None or is_test_applicant(person["name"]):
+            continue
+        pg_index[(person["name"].strip(), person["date"])].add((course_id, int(person["semester"])))
+
     pg_by_cohort = defaultdict(list)
-    for person in fetch_pg_applicants():
+    for person in all_pg:
         if not (start <= person["date"] <= end) or person["date"] < APPLY_START_DATE:
             continue
         if is_test_applicant(person["name"]):
@@ -1179,6 +1405,9 @@ def main():
 
     only_names = {name.strip() for name in args.only_names.split(",") if name.strip()} if args.only_names else None
     human_check = []
+
+    # 2.3 이관 건의 도착 과정을 먼저 정함: 도착 과정 채널('타 과정에서 이관')과 이관 나간 행의 과정 칸에 씀
+    transfer_targets, transfer_in_by_cohort = collect_review_links(gs_client, pg_index)
 
     for (course_id, semester), people in sorted(pg_by_cohort.items()):
         cohort = COURSES.get(course_id, {}).get("cohorts", {}).get(semester)
@@ -1218,6 +1447,8 @@ def main():
             updates, skipped, written, format_src, appended_rows, transferred = build_updates(
                 worksheet.get_all_values(), cohort["header_row"], rows, skip_fields, auto_log, course_id,
                 db_keys=db_keys, check_start=max(start, APPLY_START_DATE), check_end=end, only_names=only_names,
+                transfer_in=frozenset(transfer_in_by_cohort.get((course_id, semester), set())),
+                transfer_targets=transfer_targets,
             )
         except Exception:
             # 한 시트의 문제가 다른 과정/기수 처리를 막지 않도록 건너뜀
@@ -1289,7 +1520,7 @@ def main():
             review_transfers = [t for t in find_review_transfers(review_values)
                                 if not is_manual_hold(course_id, t["name"], t["apply_date"])]
             updates, notes, marked, format_src, appended_rows = build_review_transfer_updates(
-                values, cohort["header_row"], review_transfers, only_names)
+                values, cohort["header_row"], review_transfers, only_names, transfer_targets)
             human_check.extend(notes)
             if args.apply and updates:
                 try:
@@ -1321,6 +1552,9 @@ def main():
             if marked:
                 logger.info("[%s] 사업팀 이관 %d건 처리 (행 추가 %d건) %s",
                             label, len(marked), len(appended_rows), "기록" if args.apply else "기록 예정")
+
+    # 이관 누락 인원의 유입 경로 보정 (출발 과정 GA 기록으로 채움, 찾지 못한 건은 확인 목록에 남김)
+    human_check.extend(fill_transfer_channels(bq_client, gs_client, args.apply))
 
     HUMAN_CHECK_PATH.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(human_check) if human_check else "확인 필요 항목 없음"

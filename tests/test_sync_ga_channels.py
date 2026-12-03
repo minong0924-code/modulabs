@@ -117,6 +117,10 @@ class ChatGptChannelTest(unittest.TestCase):
         self.assertEqual(s.classify_channel("nid.naver.com", "referral", "(referral)"), "직접 지원")
         self.assertEqual(s.classify_channel("NID.NAVER.COM", "referral", ""), "직접 지원")
 
+    def test_naver_blog_is_modulabs_blog(self):
+        """네이버 블로그 유입(naver / blog_all)은 '블로그(네이버, 모두연)'으로 분류한다"""
+        self.assertEqual(s.classify_channel("naver", "blog_all", ""), "블로그(네이버, 모두연)")
+
     def test_littly_is_modulabs_sns(self):
         """출처 littly, 매체 etc_all은 '모두연 SNS'로 분류한다 (분류표에 없어 빈 값이 되던 문제 수정)"""
         self.assertEqual(s.classify_channel("littly", "etc_all", "kdt_26_1q"), "모두연 SNS")
@@ -250,6 +254,92 @@ class ReviewTransferTest(unittest.TestCase):
         _u, _n, marked, _f, appended_rows = s.build_review_transfer_updates(sheet, 1, transfers)
         self.assertEqual(appended_rows, [2])
         self.assertEqual(len(marked), 1)
+
+
+class TransferLinkTest(unittest.TestCase):
+    """이관 건의 도착 과정 연결과 2.2 과정·채널 칸 자동 기록을 확인"""
+
+    DATE = dt.date(2026, 12, 2)
+    ORIGIN = ("ai_agent", 4)
+    DEST = ("ai_researcher", 20)
+
+    def test_finds_transfer_when_2_3_header_is_지원일자(self):
+        """2.3 탭 날짜 열 제목이 '지원일자'여도 이관 건을 찾는다 (이전에는 '일자'만 찾아 0건이었음)"""
+        headers = ["", "지원일자", "이름", "서류 사유", "이관여부"]
+        review = [headers, ["", "2026.12.02 10:31", "구윤아", "이관", "O"]]
+        self.assertEqual(s.find_review_transfers(review), [{"name": "구윤아", "apply_date": self.DATE}])
+
+    def test_transfer_targets_only_when_single_destination(self):
+        """PG에서 다른 과정에 한 건만 있으면 도착 과정으로 연결하고, 같은 과정(출발지)은 도착으로 보지 않는다"""
+        key = ("구윤아", self.DATE)
+        origin_transfers = [(self.ORIGIN, {"name": "구윤아", "apply_date": self.DATE})]
+        targets, transfer_in = s.build_transfer_links(
+            origin_transfers, {key: {self.ORIGIN, self.DEST}})
+        self.assertEqual(targets, {key: s.cohort_label(self.DEST)})
+        self.assertEqual(transfer_in[self.DEST], {key})
+
+    def test_no_target_when_destination_unknown_or_ambiguous(self):
+        """도착 과정이 없거나 여럿이면 자동으로 연결하지 않는다"""
+        key = ("구윤아", self.DATE)
+        origin_transfers = [(self.ORIGIN, {"name": "구윤아", "apply_date": self.DATE})]
+        targets, transfer_in = s.build_transfer_links(origin_transfers, {})
+        self.assertEqual(targets, {})
+        targets, _ = s.build_transfer_links(
+            origin_transfers, {key: {self.DEST, ("data_analysis", 10)}})
+        self.assertEqual(targets, {})
+
+    def test_review_transfer_fills_course_column_for_new_row(self):
+        """2.2에 행이 없어 새로 추가할 때 '타 과정으로 이관' 칸에 도착 과정을 함께 쓴다"""
+        headers = HEADERS + [s.TRANSFER_COURSE_HEADERS[0]]
+        sheet = [headers, [""] * len(headers)]
+        sheet[1][1], sheet[1][2], sheet[1][REASON_COL] = "2026-10-18", "다른사람", ""
+        transfers = [{"name": "구윤아", "apply_date": self.DATE}]
+        targets = {("구윤아", self.DATE): s.cohort_label(self.DEST)}
+        updates, _, marked, _, _ = s.build_review_transfer_updates(sheet, 1, transfers, transfer_targets=targets)
+        values = {u["range"]: u["values"][0][0] for u in updates}
+        course_col = s.rowcol_to_a1(1, len(HEADERS) + 1)[0]  # 마지막 열 문자
+        self.assertEqual(values[f"{course_col}3"], s.cohort_label(self.DEST))
+        self.assertTrue(marked[0]["appended"])
+
+    def test_review_transfer_fills_empty_course_on_existing_transfer_row(self):
+        """사유가 이미 '이관'인 행도 과정 칸이 비어 있으면 채운다 (이미 적힌 과정은 유지)"""
+        headers = HEADERS + [s.TRANSFER_COURSE_HEADERS[0]]
+        row = [""] * len(headers)
+        row[1], row[2], row[REASON_COL] = "2026-12-02", "구윤아", s.TRANSFER_REASON
+        sheet = [headers, row]
+        transfers = [{"name": "구윤아", "apply_date": self.DATE}]
+        targets = {("구윤아", self.DATE): s.cohort_label(self.DEST)}
+        updates, _, marked, _, _ = s.build_review_transfer_updates(sheet, 1, transfers, transfer_targets=targets)
+        self.assertEqual(marked, [])
+        self.assertEqual([u["values"][0][0] for u in updates], [s.cohort_label(self.DEST)])
+
+        row[-1] = "다른 과정"  # 이미 적힌 과정은 덮어쓰지 않음
+        updates, _, _, _, _ = s.build_review_transfer_updates(sheet, 1, transfers, transfer_targets=targets)
+        self.assertEqual(updates, [])
+
+    def test_transfer_in_applicant_gets_transfer_channel(self):
+        """다른 과정에서 이관 입과한 신청자는 GA 출처와 상관없이 유입 채널을 '타 과정에서 이관'으로 쓴다"""
+        match = {"name": "구윤아", "db_submitted_at": "2026-12-02", "applicant_birth": None, "_ga_ready": True,
+                 "session_source": "google", "session_medium": "cpc", "session_campaign": ""}
+        updates, _, _, _, _, _ = s.build_updates(
+            [HEADERS], 1, [match], transfer_in={("구윤아", self.DATE)})
+        channel_values = [u["values"][0][0] for u in updates]
+        self.assertIn(s.TRANSFER_IN_CHANNEL, channel_values)
+
+    def test_reconcile_fills_course_when_marking_transfer_out(self):
+        """PG에서 사라진 행을 '이관'으로 표시할 때 도착 과정도 함께 적는다"""
+        headers = HEADERS + [s.TRANSFER_COURSE_HEADERS[0]]
+        row = [""] * len(headers)
+        row[1], row[2] = "2026-12-02", "구윤아"
+        sheet = [headers, row]
+        targets = {("구윤아", self.DATE): s.cohort_label(self.DEST)}
+        updates, _, _, _, _, transferred = s.build_updates(
+            sheet, 1, [], db_keys=set(), check_start=dt.date(2026, 10, 28), check_end=dt.date(2026, 12, 31),
+            transfer_targets=targets)
+        self.assertEqual(len(transferred), 1)
+        values = [u["values"][0][0] for u in updates]
+        self.assertIn(s.TRANSFER_REASON, values)
+        self.assertIn(s.cohort_label(self.DEST), values)
 
 
 if __name__ == "__main__":
