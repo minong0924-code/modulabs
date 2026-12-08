@@ -2,6 +2,7 @@
 
 흐름:
   1. sql/ga_applicant_match.sql을 날짜별로 실행해 내부 지원자 DB와 GA 유입 정보를 매칭
+     (uuid 우선, 없으면 신청 시각 ±10분. 매칭 실패는 '기타(유입경로 확인X)')
   2. 과정/기수별 시트를 읽어 같은 날짜·같은 이름의 행을 찾음
   3. 비어 있는 유입 채널/소재/캠페인 칸만 채움 (사람이 입력한 값은 덮어쓰지 않음)
   4. 명단 대조(PG 기준): PG에 새로 생긴 신청자(다른 과정 이관 입과 등)는 행을 추가하고, 시트에 있지만 PG에서 사라진
@@ -13,6 +14,7 @@
 """
 
 import argparse
+import calendar
 import datetime as dt
 import json
 import logging
@@ -38,7 +40,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # 같은 폴더의 DB 추출 모듈(sync_applicants_from_db)을 import하기 위해 scripts 폴더도 경로에 추가
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from src.config import COURSE_MAPPING, COURSES  # noqa: E402
+from src.config import COHORT_SETTINGS, COURSE_MAPPING, COURSES  # noqa: E402
 from sync_applicants_from_db import EXTRACT_SQL, ENV_PATH, load_env  # noqa: E402
 
 # PG 기준 명단 조회: DB 추출 조건과 같되, 생년월일이 없는 신청자도 포함 (연령대만 비움)
@@ -61,6 +63,8 @@ SQL_PATH = PROJECT_ROOT / "sql" / "ga_applicant_match.sql"
 # 이관 나간 과정의 GA 유입 정보를 찾는 쿼리 (이관 누락 인원 유입 경로 보정용)
 ORIGIN_MATCH_SQL_PATH = PROJECT_ROOT / "sql" / "ga_transfer_origin_match.sql"
 BQ_PROJECT = "modulabs-ga-workspace"
+# 2.1 일자별 유입현황을 적재한 테이블 (과정·기수별 마지막 일자 = 모집 마감일 기본값)
+DAILY_INFLOW_TABLE_ID = f"{BQ_PROJECT}.Modulabs_internal_DB.dash_daily_inflow"
 KST = dt.timezone(dt.timedelta(hours=9))
 
 BQ_SCOPES = ["https://www.googleapis.com/auth/bigquery"]
@@ -109,10 +113,17 @@ REFRESH_APPLICANTS = {
 REFRESHABLE_FIELDS = {"channel", "material", "campaign"}
 
 # 사람이 확인을 끝낸 '생년월일 없음' 신청자. PG에 생년월일이 없는 것이 확인된 경우 사람 확인 항목에서 제외합니다.
-# 키: (과정 id, 기수, 이름). 연령대는 공란으로 유지됩니다.
+# 연령대를 사람이 2.2 시트에 직접 입력한 경우도 포함합니다 (입력된 시트 값은 자동 반영이 덮어쓰지 않음).
+# 키: (과정 id, 기수, 이름).
 BIRTH_CONFIRMED_MISSING = {
     ("private_ai", 2, "임현우"),
+    ("ai_agent", 4, "서회령"),
 }
+
+# 모집 마감 후 이 개월 수 이상 지난 과정·기수는 사람 확인 목록(메일)에서 제외합니다
+RECRUIT_CLOSED_MONTHS = 1
+# 확인 목록 문구 앞의 '[구분] 과정 N기' 부분을 읽는 패턴
+HUMAN_CHECK_LABEL_PATTERN = re.compile(r"^\[[^\]]+\] (\w+) (\d+)기")
 
 # 자동 반영을 막을 신청 건 (동일인 정리 등 사람이 직접 관리). 키: (과정 id, 이름, 신청일)
 # 해당 건은 2.2 시트에 값을 쓰지 않고, 명단 대조로 사유 '이관'을 적지 않으며, 2.3 이관도 반영하지 않습니다.
@@ -147,7 +158,6 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("google", "organic"): "구글 검색",
     ("naver", "organic"): "네이버 검색",
     ("m.search.naver.com", "referral"): "네이버 검색",
-    ("direct", "(none)"): "직접 지원",
     ("(direct)", "(none)"): "직접 지원",
     ("kauth.kakao.com", "referral"): "직접 지원",
     ("apply.aiffel.io", "referral"): "직접 지원",
@@ -168,12 +178,20 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("instagram", "board_all"): "기타(유가)",
     # 모두연 네이버 블로그 유입은 자사·커뮤니티로 집계 (config.CHANNEL_GROUP_MAP에서 그룹 지정)
     ("naver", "blog_all"): "블로그(네이버, 모두연)",
+    # 재직자 과정 모두연 블로그 유입 (GA 출처 modulabs, 매체 blog_all, 소재에 modulabsblog 포함)
+    ("modulabs", "blog_all"): "블로그(네이버, 모두연)",
+    # Gemini 등 AI 어시스턴트 경유 유입은 LLM 채널로 집계
+    ("gemini.google.com", "ai-assistant"): "LLM(GPT, 퍼플렉시티 등)",
     # 모두연 SNS 유입 (GA 출처 littly, 매체 etc_all)
     ("littly", "etc_all"): "모두연 SNS",
     ("etc", "board_all"): "HRD Net",
     ("goyong24", "referral"): "HRD Net",
     ("work24.go.kr", "referral"): "HRD Net",
 }
+
+# GA 매칭 실패(또는 출처 확인 불가) 시 SQL이 넣는 session_source 값과 그때 쓰는 시트 채널 이름
+UNMATCHED_SOURCE = "(unmatched)"
+UNKNOWN_CHANNEL = "기타(유입경로 확인X)"
 
 # 출처가 이 문자열로 시작하면 '직접 지원'으로 분류 (네이버 로그인 페이지 경유 신청, 예: nid.naver.com)
 NAVER_LOGIN_SOURCE_PREFIX = "nid.naver.com"
@@ -260,6 +278,9 @@ def classify_channel(source, medium, campaign):
     Returns:
         유입 채널 이름 또는 None
     """
+    if source == UNMATCHED_SOURCE:
+        # GA에서 유입 경로를 찾지 못한 신청은 '직접 지원'이 아니라 확인 불가로 기록
+        return UNKNOWN_CHANNEL
     if (source or "").lower() == "chatgpt" and (medium or "").lower() == "da":
         # ChatGPT 광고는 광고별(캠페인·소재)로 돌리므로 별도 채널로 묶고 캠페인·소재를 기록
         return "ChatGPT DA"
@@ -581,9 +602,38 @@ def read_sheet_values_with_retry(gs_client, cohort, attempts=4, sheet_name=None)
         시트 값 2차원 리스트. 모든 시도가 실패하면 마지막 예외를 다시 던집니다.
     """
     tab = sheet_name or cohort["sheet_name"]
+    return call_with_quota_retry(
+        lambda: gs_client.open_by_key(cohort["sheet_id"]).worksheet(tab).get_all_values(), attempts=attempts)
+
+
+def open_worksheet_with_retry(gs_client, cohort, attempts=4):
+    """기수 시트 탭을 엽니다. 분당 읽기 한도(429) 초과 시 대기 후 다시 시도합니다.
+
+    Args:
+        gs_client: gspread 클라이언트
+        cohort: COURSES의 기수 설정 dict (sheet_id, sheet_name 포함)
+        attempts: 최대 시도 횟수
+
+    Returns:
+        gspread Worksheet 객체
+    """
+    return call_with_quota_retry(
+        lambda: gs_client.open_by_key(cohort["sheet_id"]).worksheet(cohort["sheet_name"]), attempts=attempts)
+
+
+def call_with_quota_retry(func, attempts=4):
+    """Google Sheets 호출을 실행하고, 429(읽기 한도) 오류면 대기 후 재시도합니다.
+
+    Args:
+        func: 인자 없이 호출할 함수
+        attempts: 최대 시도 횟수
+
+    Returns:
+        func의 반환값. 모든 시도가 실패하면 마지막 예외를 다시 던집니다.
+    """
     for attempt in range(1, attempts + 1):
         try:
-            return gs_client.open_by_key(cohort["sheet_id"]).worksheet(tab).get_all_values()
+            return func()
         except gspread.exceptions.APIError as error:
             if "429" not in str(error) or attempt == attempts:
                 raise
@@ -1169,6 +1219,72 @@ def needs_birth_check(course_id, semester, name, birth):
     return not birth and (course_id, semester, name) not in BIRTH_CONFIRMED_MISSING
 
 
+def fetch_recruit_end_dates(bq_client):
+    """과정·기수별 모집 마감일을 구합니다.
+
+    COHORT_SETTINGS에 recruit_end가 있으면 그 값을, 없으면 2.1 시트 마지막 일자(BigQuery 적재본)를 씁니다.
+    대시보드의 모집 마감일 기본값과 같은 기준입니다.
+
+    Args:
+        bq_client: bigquery.Client 객체
+
+    Returns:
+        {(과정 id, 기수): datetime.date} dict. 조회에 실패하면 빈 dict (확인 목록을 줄이지 않음)
+    """
+    ends = {}
+    try:
+        query = (f"SELECT course_id, semester, MAX(date) AS last_date "
+                 f"FROM `{DAILY_INFLOW_TABLE_ID}` GROUP BY course_id, semester")
+        for row in bq_client.query(query).result():
+            if row["last_date"] is not None:
+                ends[(row["course_id"], int(row["semester"]))] = row["last_date"]
+    except Exception:
+        logger.exception("2.1 시트 마지막 일자 조회 실패: 모집 마감 기준 제외를 건너뜁니다")
+        return {}
+    for key, setting in COHORT_SETTINGS.items():
+        if setting.get("recruit_end"):
+            ends[key] = dt.date.fromisoformat(setting["recruit_end"])
+    return ends
+
+
+def months_before(day, months):
+    """날짜에서 지정한 개월 수만큼 앞선 날짜를 구합니다 (말일 보정 포함).
+
+    Args:
+        day: 기준 날짜 (datetime.date)
+        months: 뺄 개월 수
+
+    Returns:
+        datetime.date
+    """
+    month_index = day.year * 12 + day.month - 1 - months
+    year, month = divmod(month_index, 12)
+    month += 1
+    return dt.date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+def drop_closed_cohort_notes(human_check, recruit_ends, today):
+    """모집 마감 후 RECRUIT_CLOSED_MONTHS개월 이상 지난 과정·기수의 확인 항목을 뺍니다.
+
+    Args:
+        human_check: 확인 필요 문구 목록
+        recruit_ends: fetch_recruit_end_dates()가 반환한 {(과정 id, 기수): 마감일} dict
+        today: 메일 발송 기준일 (datetime.date)
+
+    Returns:
+        남길 확인 필요 문구 목록
+    """
+    cutoff = months_before(today, RECRUIT_CLOSED_MONTHS)
+    kept = []
+    for line in human_check:
+        match = HUMAN_CHECK_LABEL_PATTERN.match(line)
+        end = recruit_ends.get((match.group(1), int(match.group(2)))) if match else None
+        if end is not None and end <= cutoff:
+            continue
+        kept.append(line)
+    return kept
+
+
 def cohort_label(course_cohort):
     """(과정ID, 기수)를 사람이 읽는 과정 이름으로 바꿉니다. 예: ('ai_researcher', 20) → 'AI리서처 20기'
 
@@ -1245,7 +1361,7 @@ for _code, _course_id in COURSE_MAPPING.items():
 def fetch_origin_match(bq_client, name, apply_date, origin_code):
     """이관 나간 과정(출발 과정)에서 한 신청의 GA 유입 정보를 찾습니다.
 
-    sql/ga_transfer_origin_match.sql을 씁니다. 신청 시각 ±10초 또는 uuid로 출발 과정 페이지의 Apply_step2 이벤트와 맞춥니다.
+    sql/ga_transfer_origin_match.sql을 씁니다. uuid 또는 신청 시각 ±10분으로 출발 과정 페이지의 Apply_step2 이벤트와 맞춥니다.
 
     Args:
         bq_client: bigquery.Client 객체
@@ -1330,7 +1446,7 @@ def fill_transfer_channels(bq_client, gs_client, apply):
                 logger.info("  %s → %s", update["range"], update["values"][0][0])
             if apply and updates:
                 try:
-                    worksheet = gs_client.open_by_key(cohort["sheet_id"]).worksheet(cohort["sheet_name"])
+                    worksheet = open_worksheet_with_retry(gs_client, cohort)
                     worksheet.batch_update(updates, value_input_option="RAW")
                     append_auto_log(bq_client, course_id, semester, written)
                     logger.info("[%s] 이관 유입 경로 기록 완료", label)
@@ -1447,7 +1563,7 @@ def main():
         db_keys = {(row["name"].strip(), parse_date(row["db_submitted_at"])) for row in rows} | test_keys | hold_keys
 
         try:
-            worksheet = gs_client.open_by_key(cohort["sheet_id"]).worksheet(cohort["sheet_name"])
+            worksheet = open_worksheet_with_retry(gs_client, cohort)
             is_employed = COURSES[course_id]["type"] == "employed"
             skip_fields = EMPLOYED_SKIP_FIELDS if is_employed else frozenset()
             updates, skipped, written, format_src, appended_rows, transferred = build_updates(
@@ -1530,7 +1646,7 @@ def main():
             human_check.extend(notes)
             if args.apply and updates:
                 try:
-                    worksheet = gs_client.open_by_key(cohort["sheet_id"]).worksheet(cohort["sheet_name"])
+                    worksheet = open_worksheet_with_retry(gs_client, cohort)
                     worksheet.batch_update(updates, value_input_option="RAW")
                 except Exception:
                     logger.exception("[%s] 사업팀 이관 반영 기록 실패", label)
@@ -1561,6 +1677,14 @@ def main():
 
     # 이관 누락 인원의 유입 경로 보정 (출발 과정 GA 기록으로 채움, 찾지 못한 건은 확인 목록에 남김)
     human_check.extend(fill_transfer_channels(bq_client, gs_client, args.apply))
+
+    # 모집 마감 후 1개월 이상 지난 과정·기수는 메일의 확인 목록에서 뺍니다
+    recruit_ends = fetch_recruit_end_dates(bq_client)
+    today = dt.datetime.now(KST).date()
+    kept = drop_closed_cohort_notes(human_check, recruit_ends, today)
+    if len(kept) != len(human_check):
+        logger.info("모집 마감 %d개월 이상 경과 과정의 확인 항목 %d건 제외", RECRUIT_CLOSED_MONTHS, len(human_check) - len(kept))
+    human_check = kept
 
     HUMAN_CHECK_PATH.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(human_check) if human_check else "확인 필요 항목 없음"

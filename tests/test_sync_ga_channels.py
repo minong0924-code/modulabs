@@ -156,6 +156,38 @@ class BirthCheckTest(unittest.TestCase):
         """이름이 같아도 다른 기수는 확인 완료로 보지 않는다"""
         self.assertTrue(s.needs_birth_check("private_ai", 1, "임현우", None))
 
+    def test_age_entered_by_hand_is_excluded(self):
+        """연령대를 사람이 직접 입력한 서회령(ai_agent 4기)은 사람 확인 대상이 아니다"""
+        self.assertFalse(s.needs_birth_check("ai_agent", 4, "서회령", None))
+
+
+class RecruitClosedFilterTest(unittest.TestCase):
+    """모집 마감 후 1개월 이상 지난 과정·기수의 확인 항목 제외 테스트"""
+
+    def test_months_before_handles_month_end(self):
+        """기준일에서 1개월 전은 말일 보정을 거쳐 계산한다"""
+        self.assertEqual(s.months_before(dt.date(2026, 12, 4), 1), dt.date(2026, 11, 4))
+        self.assertEqual(s.months_before(dt.date(2026, 3, 31), 1), dt.date(2026, 2, 28))
+
+    def test_closed_for_one_month_or_more_is_dropped(self):
+        """마감일이 기준일 1개월 전과 같거나 이전이면 확인 항목에서 뺀다"""
+        ends = {("data_analysis", 8): dt.date(2026, 8, 27), ("data_analysis", 10): dt.date(2026, 12, 11)}
+        lines = ["[이관 인원] data_analysis 8기 297행 2026-08-28 이가언: 사유 '이관'",
+                 "[이관 인원] data_analysis 10기 5행 2026-11-01 홍길동: 사유 '이관'"]
+        kept = s.drop_closed_cohort_notes(lines, ends, dt.date(2026, 12, 4))
+        self.assertEqual(kept, [lines[1]])
+
+    def test_boundary_day_is_dropped(self):
+        """마감일이 정확히 1개월 전(2026-11-04)이면 '1개월 이상 경과'로 보고 뺀다"""
+        ends = {("ai_agent", 4): dt.date(2026, 11, 4)}
+        lines = ["[생년월일 없음] ai_agent 4기 2026-12-01 홍길동: 연령대 공란"]
+        self.assertEqual(s.drop_closed_cohort_notes(lines, ends, dt.date(2026, 12, 4)), [])
+
+    def test_unknown_cohort_and_unlabeled_lines_are_kept(self):
+        """마감일을 모르는 기수와 기수 표기가 없는 문구는 그대로 남긴다"""
+        lines = ["[이관 확인 실패] planning_dev 9기: 시트 읽기 실패", "확인 필요 항목 없음"]
+        self.assertEqual(s.drop_closed_cohort_notes(lines, {}, dt.date(2026, 12, 4)), lines)
+
 
 class ManualHoldTest(unittest.TestCase):
     """자동 반영 보류 신청 건(동일인 정리) 판정 테스트"""
@@ -369,6 +401,22 @@ class PrivateAiCodeTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertIn("'%/private-ai%' THEN 'PRIVATE-AI'", text, path.name)
         self.assertIn("'PRIVATE-AI'", s.SQL_PATH.read_text(encoding="utf-8").split("FROM `")[0] + "'PRIVATE-AI'")
+
+
+class UnmatchedChannelTest(unittest.TestCase):
+    """GA 매칭 실패 건은 '직접 지원'이 아니라 '기타(유입경로 확인X)'로 구분하는지 확인"""
+
+    def test_unmatched_is_unknown_channel(self):
+        """SQL이 매칭 실패를 '(unmatched)'로 넣으면 '기타(유입경로 확인X)'로 분류한다"""
+        self.assertEqual(s.classify_channel("(unmatched)", "(none)", "(not set)"), "기타(유입경로 확인X)")
+
+    def test_real_direct_stays_direct(self):
+        """GA가 실제로 기록한 직접 유입((direct) / (none))은 '직접 지원'을 유지한다"""
+        self.assertEqual(s.classify_channel("(direct)", "(none)", "(direct)"), "직접 지원")
+
+    def test_lowercase_direct_is_no_longer_direct(self):
+        """예전 기본값 'direct'는 더 이상 '직접 지원'으로 분류하지 않는다 (미확인은 별도 값으로 구분)"""
+        self.assertIsNone(s.classify_channel("direct", "(none)", "(not set)"))
 
 
 if __name__ == "__main__":
