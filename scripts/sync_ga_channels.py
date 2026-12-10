@@ -62,6 +62,8 @@ logger = logging.getLogger("sync_ga_channels")
 SQL_PATH = PROJECT_ROOT / "sql" / "ga_applicant_match.sql"
 # 이관 나간 과정의 GA 유입 정보를 찾는 쿼리 (이관 누락 인원 유입 경로 보정용)
 ORIGIN_MATCH_SQL_PATH = PROJECT_ROOT / "sql" / "ga_transfer_origin_match.sql"
+# 내부 DB에 신청 기록이 없는 2.3 이관 건을 신청 시각(±10분)으로 찾는 쿼리
+ORIGIN_TIME_MATCH_SQL_PATH = PROJECT_ROOT / "sql" / "ga_transfer_origin_by_time.sql"
 BQ_PROJECT = "modulabs-ga-workspace"
 # 2.1 일자별 유입현황을 적재한 테이블 (과정·기수별 마지막 일자 = 모집 마감일 기본값)
 DAILY_INFLOW_TABLE_ID = f"{BQ_PROJECT}.Modulabs_internal_DB.dash_daily_inflow"
@@ -156,6 +158,8 @@ CHANNEL_BY_SOURCE_MEDIUM = {
     ("naver", "bsa_mo"): "네이버 브검",
     ("naver", "cpc"): "네이버 SA",
     ("google", "organic"): "구글 검색",
+    # Bing 자연 검색 유입도 요청에 따라 '구글 검색'으로 묶음 (검색엔진 자연 유입 그룹)
+    ("bing", "organic"): "구글 검색",
     ("naver", "organic"): "네이버 검색",
     ("m.search.naver.com", "referral"): "네이버 검색",
     ("(direct)", "(none)"): "직접 지원",
@@ -709,6 +713,19 @@ def find_review_transfers(review_values):
     Returns:
         [{"name", "apply_date"}] 목록. 헤더를 찾지 못하면 빈 목록을 반환합니다.
     """
+    return [{"name": item["name"], "apply_date": item["apply_date"]}
+            for item in scan_review_transfers(review_values)]
+
+
+def scan_review_transfers(review_values):
+    """find_review_transfers와 같은 기준으로 이관 건을 찾고, 신청 시각(applied_at)도 함께 돌려줍니다.
+
+    Args:
+        review_values: 2.3 탭 get_all_values() 결과 (2차원 리스트)
+
+    Returns:
+        [{"name", "apply_date", "applied_at"}] 목록 (applied_at은 시각이 없으면 None)
+    """
     header_idx = None
     for idx, row in enumerate(review_values[:REVIEW_HEADER_SEARCH_ROWS]):
         names = [h.strip() for h in row]
@@ -724,6 +741,7 @@ def find_review_transfers(review_values):
     date_col = next(headers.index(title) for title in REVIEW_DATE_HEADERS if title in headers)
     reason_cols = [i for i, h in enumerate(headers) if h == "사유"]
     flag_cols = [i for i, h in enumerate(headers) if h == "이관여부"]
+    age_col = headers.index("나이") if "나이" in headers else None
 
     found = []
     seen = set()
@@ -738,8 +756,108 @@ def find_review_transfers(review_values):
         if not is_transfer or (name, date) in seen:
             continue
         seen.add((name, date))
-        found.append({"name": name, "apply_date": date})
+        found.append({
+            "name": name,
+            "apply_date": date,
+            "applied_at": parse_review_datetime(cell(row, date_col)),
+            "age": parse_sheet_age(cell(row, age_col)) if age_col is not None else None,
+        })
     return found
+
+
+AGE_RE = re.compile(r"(\d+)\s*세")
+
+
+def parse_sheet_age(text):
+    """2.3 나이 칸('45세' 형식)을 정수로 변환합니다. 형식이 다르면 None.
+
+    Args:
+        text: 2.3 탭 나이 칸 값
+
+    Returns:
+        나이(int) 또는 None
+    """
+    match = AGE_RE.search(text or "")
+    return int(match.group(1)) if match else None
+
+
+def korean_age(birth, on_date):
+    """생년월일과 기준일로 만 나이를 구합니다.
+
+    Args:
+        birth: 생년월일 (datetime.date)
+        on_date: 기준일 (신청일, datetime.date)
+
+    Returns:
+        만 나이(int)
+    """
+    return on_date.year - birth.year - ((on_date.month, on_date.day) < (birth.month, birth.day))
+
+
+def find_age_mismatches(review_items, birth_map):
+    """2.3 나이가 내부 DB 생년월일과 맞지 않는 이관 건을 찾습니다 (동명이인을 같은 사람으로 잘못 묶는 것 방지).
+
+    만 나이 기준 ±1살까지는 허용합니다 (연 나이·사업팀 반올림 차이). 같은 (이름, 신청일)에 생년월일이
+    여럿이면 하나라도 맞으면 통과시킵니다. DB에 없거나 2.3에 나이가 없으면 확인하지 않습니다.
+
+    Args:
+        review_items: scan_review_transfers 결과 목록
+        birth_map: fetch_birth_map 결과 {(이름, 신청일): set(생년월일)}
+
+    Returns:
+        {(이름, 신청일): (2.3 나이, [DB 생년월일 문자열])} dict. 맞지 않는 건만 담습니다.
+    """
+    mismatches = {}
+    for item in review_items:
+        key = (item["name"], item["apply_date"])
+        births = birth_map.get(key)
+        if item.get("age") is None or not births:
+            continue
+        if any(abs(item["age"] - korean_age(birth, item["apply_date"])) <= 1 for birth in births):
+            continue
+        mismatches[key] = (item["age"], sorted(str(b) for b in births))
+    return mismatches
+
+
+def fetch_birth_map(bq_client):
+    """내부 DB 신청 기록에서 (이름, 신청일)별 생년월일 집합을 읽습니다.
+
+    Args:
+        bq_client: bigquery.Client 객체
+
+    Returns:
+        {(이름, 신청일): set(datetime.date)} dict
+    """
+    sql = """
+    SELECT name, DATE(CAST(submitted_at AS TIMESTAMP)) AS apply_date, applicant_birth
+    FROM `modulabs-ga-workspace.Modulabs_internal_DB.KDT_Daily_Apply`
+    WHERE name IS NOT NULL AND applicant_birth IS NOT NULL
+    """
+    birth_map = defaultdict(set)
+    for row in bq_client.query(sql).result():
+        birth = row["applicant_birth"]
+        if isinstance(birth, str):
+            birth = dt.date.fromisoformat(birth[:10])
+        birth_map[(row["name"].strip(), row["apply_date"])].add(birth)
+    return dict(birth_map)
+
+
+def parse_review_datetime(text):
+    """2.3 일자 칸('2026.12.07 00:53' 형식)을 KST 기준 datetime으로 변환합니다. 시각이 없거나 형식이 다르면 None.
+
+    Args:
+        text: 2.3 탭 일자 칸 값
+
+    Returns:
+        datetime (KST, tzinfo 포함) 또는 None
+    """
+    value = (text or "").strip()
+    for fmt in ("%Y.%m.%d %H:%M", "%Y-%m-%d %H:%M"):
+        try:
+            return dt.datetime.strptime(value, fmt).replace(tzinfo=KST)
+        except ValueError:
+            continue
+    return None
 
 
 def build_review_transfer_updates(sheet_values, header_row, review_transfers, only_names=None, transfer_targets=None,
@@ -1325,31 +1443,59 @@ def build_transfer_links(origin_transfers, pg_index):
     return targets, transfer_in
 
 
-def collect_review_links(gs_client, pg_index):
+def collect_review_links(gs_client, pg_index, birth_map=None):
     """모든 과정·기수의 2.3 사업팀 시트에서 이관 건을 모아 도착 과정을 연결합니다.
 
+    2.3 나이가 내부 DB 생년월일과 맞지 않는 건(동명이인 의심)은 연결하지 않고 목록으로 돌려줍니다.
     시트 읽기에 실패한 기수는 건너뜁니다 (이 실패는 아래 2.2 반영 단계에서 확인 목록에 남습니다).
 
     Args:
         gs_client: gspread 클라이언트
         pg_index: build_transfer_links에 넘길 PG 신청 과정 색인
+        birth_map: fetch_birth_map 결과 (None이면 나이 검사를 하지 않음)
 
     Returns:
-        build_transfer_links 결과 (targets, transfer_in)
+        (targets, transfer_in, mismatches): build_transfer_links 결과와,
+        mismatches는 [(과정ID, 기수, 이름, 신청일, 2.3 나이, DB 생년월일 목록)] 목록
     """
     origin_transfers = []
+    mismatches = []
     for course_id, course in COURSES.items():
         for semester, cohort in sorted(course.get("cohorts", {}).items()):
             try:
-                review_values = read_sheet_values_with_retry(gs_client, cohort, sheet_name=REVIEW_TAB)
+                items = read_review_items(gs_client, cohort)
             except Exception:
                 logger.warning("[%s %s기] 2.3 이관 도착 과정 확인을 건너뜁니다", course_id, semester)
                 continue
-            for item in find_review_transfers(review_values):
+            age_mismatch = find_age_mismatches(items, birth_map or {})
+            for (name, date), (sheet_age, births) in age_mismatch.items():
+                mismatches.append((course_id, semester, name, date, sheet_age, births))
+            for item in items:
+                if (item["name"], item["apply_date"]) in age_mismatch:
+                    continue
                 if is_manual_hold(course_id, item["name"], item["apply_date"]):
                     continue
                 origin_transfers.append(((course_id, semester), item))
-    return build_transfer_links(origin_transfers, pg_index)
+    targets, transfer_in = build_transfer_links(origin_transfers, pg_index)
+    return targets, transfer_in, mismatches
+
+
+def age_mismatch_note(course_id, semester, name, date, sheet_age, births):
+    """나이 불일치 건의 확인 목록 문구를 만듭니다.
+
+    Args:
+        course_id: 과정 ID
+        semester: 기수
+        name: 신청자 이름
+        date: 신청일 (datetime.date)
+        sheet_age: 2.3 나이
+        births: 내부 DB 생년월일 문자열 목록
+
+    Returns:
+        확인 목록에 넣을 문구
+    """
+    return (f"[2.3 나이 불일치] {course_id} {semester}기 {date} {name}: 2.3 나이 {sheet_age}세, "
+            f"내부 DB 생년월일 {', '.join(births)} - 동명이인 가능성이 있어 이관 반영을 보류합니다 (사업팀 확인 필요)")
 
 
 # 과정ID → PG 과정 코드 역매핑 (이관 출발 과정의 GA 조회에 사용)
@@ -1386,16 +1532,65 @@ def fetch_origin_match(bq_client, name, apply_date, origin_code):
     return match
 
 
-def fill_transfer_channels(bq_client, gs_client, apply):
+def read_review_items(gs_client, cohort):
+    """2.3 사업팀 시트의 이관 건 목록(신청 시각·나이 포함)을 읽습니다.
+
+    Args:
+        gs_client: gspread 클라이언트
+        cohort: 과정·기수 설정 dict (sheet_id 포함)
+
+    Returns:
+        scan_review_transfers 결과 목록
+    """
+    review_values = read_sheet_values_with_retry(gs_client, cohort, sheet_name=REVIEW_TAB)
+    return scan_review_transfers(review_values)
+
+
+def fetch_origin_match_by_time(bq_client, name, applied_at, origin_code):
+    """내부 DB에 신청 기록이 없는 2.3 이관 건을 신청 시각(±10분)으로 출발 과정 GA 기록에 맞춥니다.
+
+    sql/ga_transfer_origin_by_time.sql을 씁니다. 후보 사용자가 한 명일 때만 채택하고,
+    여러 명이거나 없으면 자동으로 정하지 않습니다 (잘못된 유입 채널 기록 방지).
+
+    Args:
+        bq_client: bigquery.Client 객체
+        name: 신청자 이름
+        applied_at: 2.3 신청 시각 (KST tzinfo 포함 datetime)
+        origin_code: 출발 과정 PG 코드 (예: 'EDATA')
+
+    Returns:
+        (match, reason): match는 build_updates에 넘길 dict(없으면 None), reason은 실패 사유 문구(성공 시 빈 문자열)
+    """
+    sql = ORIGIN_TIME_MATCH_SQL_PATH.read_text(encoding="utf-8")
+    applied_utc = applied_at.astimezone(dt.timezone.utc)
+    job_config = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("target_date", "DATE", applied_at.date()),
+        bigquery.ScalarQueryParameter("origin_ts", "TIMESTAMP", applied_utc),
+        bigquery.ScalarQueryParameter("course_code", "STRING", origin_code),
+    ])
+    rows = [dict(row.items()) for row in bq_client.query(sql, job_config=job_config).result()]
+    if not rows:
+        return None, "출발 과정 GA 기록을 찾지 못함 (신청 시각 ±10분 내 이벤트 없음)"
+    if len(rows) > 1:
+        return None, f"신청 시각 ±10분 내 GA 사용자 {len(rows)}명으로 특정 불가"
+    match = rows[0]
+    match.update({"name": name, "db_submitted_at": applied_at.date().isoformat(),
+                  "applicant_birth": None, "_ga_ready": True})
+    return match, ""
+
+
+def fill_transfer_channels(bq_client, gs_client, apply, birth_map=None):
     """사유가 '이관'인데 유입 채널이 빈 2.2 행에, 출발 과정의 GA 유입 경로를 채웁니다.
 
     2.3 사업팀 이관으로 새로 추가된 행처럼 유입 정보가 비어 있는 건이 대상입니다.
     사람이 입력한 채널은 덮어쓰지 않습니다 (build_updates의 기존 보호 로직 사용).
+    2.3 나이가 DB 생년월일과 다른 동명이인 의심 건은 채우지 않습니다.
 
     Args:
         bq_client: bigquery.Client 객체
         gs_client: gspread 클라이언트
         apply: True면 시트에 기록, False면 드라이런
+        birth_map: fetch_birth_map 결과 (None이면 나이 검사를 하지 않음)
 
     Returns:
         확인이 필요한 항목 문구 목록 (유입 경로를 찾지 못한 건)
@@ -1427,12 +1622,37 @@ def fill_transfer_channels(bq_client, gs_client, apply):
                 continue
 
             matches = []
+            review_items = None  # 2.3 이관 건 목록. 나이 검사와 시각 기준 매칭에 필요할 때 기수당 한 번만 읽음
+            review_times, age_mismatch = {}, {}
             for name, date in targets:
                 if is_test_applicant(name):
                     continue
+                if review_items is None:
+                    try:
+                        review_items = read_review_items(gs_client, cohort)
+                    except Exception:
+                        logger.exception("[%s] 2.3 이관 건 읽기 실패", label)
+                        review_items = []
+                        notes.append(f"[유입 경로 확인 실패] {label}: 2.3 시트 읽기 실패로 나이 검사와 시각 기준 매칭을 건너뜁니다")
+                    review_times = {(i["name"], i["apply_date"]): i["applied_at"] for i in review_items if i["applied_at"]}
+                    age_mismatch = find_age_mismatches(review_items, birth_map or {})
+                if (name, date) in age_mismatch:
+                    # 2.3 나이가 DB 생년월일과 다르면 동명이인이므로 GA 기록을 붙이지 않음
+                    sheet_age, births = age_mismatch[(name, date)]
+                    notes.append(age_mismatch_note(course_id, semester, name, date, sheet_age, births)
+                                 + " (유입 채널 기록 보류)")
+                    continue
                 match = fetch_origin_match(bq_client, name, date, origin_code)
+                reason = "출발 과정 GA 기록을 찾지 못함"
                 if match is None:
-                    notes.append(f"[유입 경로 확인 필요] {label} {date} {name}: 출발 과정 GA 기록을 찾지 못함 (유입 채널 직접 입력 필요)")
+                    # 내부 DB에 신청 기록이 없는 2.3 전용 이관 건은 2.3 신청 시각으로 GA 사용자를 찾음
+                    applied_at = review_times.get((name, date))
+                    if applied_at is None:
+                        reason = "출발 과정 GA 기록을 찾지 못함 (2.3 신청 시각 없음)"
+                    else:
+                        match, reason = fetch_origin_match_by_time(bq_client, name, applied_at, origin_code)
+                if match is None:
+                    notes.append(f"[유입 경로 확인 필요] {label} {date} {name}: {reason} (유입 채널 직접 입력 필요)")
                     continue
                 matches.append(match)
             if not matches:
@@ -1486,7 +1706,7 @@ def main():
 
     if args.fill_transfer_channels:
         # 유입 경로만 채우는 단독 실행 (명단 기록·이관 표시는 하지 않음)
-        notes = fill_transfer_channels(bq_client, gs_client, args.apply)
+        notes = fill_transfer_channels(bq_client, gs_client, args.apply, fetch_birth_map(bq_client))
         logger.info("이관 유입 경로 확인 완료 (확인 필요 %d건)", len(notes))
         for note in notes:
             logger.warning(note)
@@ -1529,7 +1749,12 @@ def main():
     human_check = []
 
     # 2.3 이관 건의 도착 과정을 먼저 정함: 도착 과정 채널('타 과정에서 이관')과 이관 나간 행의 과정 칸에 씀
-    transfer_targets, transfer_in_by_cohort = collect_review_links(gs_client, pg_index)
+    # 2.3 나이와 DB 생년월일 대조 (동명이인을 같은 사람으로 묶지 않도록 이관 반영을 보류)
+    birth_map = fetch_birth_map(bq_client)
+    transfer_targets, transfer_in_by_cohort, age_mismatches = collect_review_links(gs_client, pg_index, birth_map)
+    mismatch_keys = {(c, sem, name, date) for c, sem, name, date, _age, _births in age_mismatches}
+    for course_id_m, semester_m, name_m, date_m, sheet_age, births in age_mismatches:
+        human_check.append(age_mismatch_note(course_id_m, semester_m, name_m, date_m, sheet_age, births))
 
     for (course_id, semester), people in sorted(pg_by_cohort.items()):
         cohort = COURSES.get(course_id, {}).get("cohorts", {}).get(semester)
@@ -1640,7 +1865,8 @@ def main():
                 continue
             # 자동 반영 보류 건은 2.3 이관이 있어도 2.2 사유 칸을 바꾸지 않음
             review_transfers = [t for t in find_review_transfers(review_values)
-                                if not is_manual_hold(course_id, t["name"], t["apply_date"])]
+                                if not is_manual_hold(course_id, t["name"], t["apply_date"])
+                                and (course_id, semester, t["name"], t["apply_date"]) not in mismatch_keys]
             updates, notes, marked, format_src, appended_rows = build_review_transfer_updates(
                 values, cohort["header_row"], review_transfers, only_names, transfer_targets, label=label)
             human_check.extend(notes)
@@ -1676,7 +1902,7 @@ def main():
                             label, len(marked), len(appended_rows), "기록" if args.apply else "기록 예정")
 
     # 이관 누락 인원의 유입 경로 보정 (출발 과정 GA 기록으로 채움, 찾지 못한 건은 확인 목록에 남김)
-    human_check.extend(fill_transfer_channels(bq_client, gs_client, args.apply))
+    human_check.extend(fill_transfer_channels(bq_client, gs_client, args.apply, birth_map))
 
     # 모집 마감 후 1개월 이상 지난 과정·기수는 메일의 확인 목록에서 뺍니다
     recruit_ends = fetch_recruit_end_dates(bq_client)
@@ -1686,6 +1912,8 @@ def main():
         logger.info("모집 마감 %d개월 이상 경과 과정의 확인 항목 %d건 제외", RECRUIT_CLOSED_MONTHS, len(human_check) - len(kept))
     human_check = kept
 
+    # 같은 확인 문구가 여러 단계에서 나오면 한 번만 남김
+    human_check = list(dict.fromkeys(human_check))
     HUMAN_CHECK_PATH.parent.mkdir(parents=True, exist_ok=True)
     text = "\n".join(human_check) if human_check else "확인 필요 항목 없음"
     HUMAN_CHECK_PATH.write_text(text + "\n", encoding="utf-8")

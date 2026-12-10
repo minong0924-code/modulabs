@@ -418,6 +418,112 @@ class UnmatchedChannelTest(unittest.TestCase):
         """예전 기본값 'direct'는 더 이상 '직접 지원'으로 분류하지 않는다 (미확인은 별도 값으로 구분)"""
         self.assertIsNone(s.classify_channel("direct", "(none)", "(not set)"))
 
+    def test_bing_organic은_구글_검색으로_분류(self):
+        """Bing 자연 검색 유입은 요청에 따라 '구글 검색'으로 분류한다"""
+        self.assertEqual(s.classify_channel("bing", "organic", "(organic)"), "구글 검색")
+
+
+class AgeIdentityCheckTest(unittest.TestCase):
+    """2.3 나이와 DB 생년월일 대조로 동명이인을 걸러내는지 테스트"""
+
+    def test_2_3_나이_칸을_정수로_읽는다(self):
+        """'45세' 형식은 45, 형식이 다르면 None"""
+        self.assertEqual(s.parse_sheet_age("45세"), 45)
+        self.assertIsNone(s.parse_sheet_age(""))
+        self.assertIsNone(s.parse_sheet_age("미상"))
+
+    def test_만_나이_계산(self):
+        """생일이 지나지 않았으면 만 나이는 한 살 적다"""
+        self.assertEqual(s.korean_age(dt.date(1981, 10, 26), dt.date(2026, 9, 21)), 44)
+        self.assertEqual(s.korean_age(dt.date(1965, 12, 22), dt.date(2026, 12, 5)), 60)
+
+    def test_동명이인은_나이_불일치로_잡는다(self):
+        """김현경 사례: 2.3 45세, DB 1965년생(만 60세)은 불일치"""
+        items = [{"name": "김현경", "apply_date": dt.date(2026, 12, 5), "age": 45}]
+        birth_map = {("김현경", dt.date(2026, 12, 5)): {dt.date(1965, 12, 22)}}
+        mismatches = s.find_age_mismatches(items, birth_map)
+        self.assertIn(("김현경", dt.date(2026, 12, 5)), mismatches)
+
+    def test_같은_사람은_한살_차이까지_통과시킨다(self):
+        """김현경 9-21 건: 2.3 45세, DB 1981년생(만 44세, 연 나이 46세)은 통과"""
+        items = [{"name": "김현경", "apply_date": dt.date(2026, 9, 21), "age": 45}]
+        birth_map = {("김현경", dt.date(2026, 9, 21)): {dt.date(1981, 10, 26)}}
+        self.assertEqual(s.find_age_mismatches(items, birth_map), {})
+
+    def test_DB에_없거나_나이가_없으면_검사하지_않는다(self):
+        """확인할 수 없는 건은 불일치로 보지 않는다"""
+        items = [{"name": "이정석", "apply_date": dt.date(2026, 12, 7), "age": 57},
+                 {"name": "홍순근", "apply_date": dt.date(2026, 12, 8), "age": None}]
+        birth_map = {("홍순근", dt.date(2026, 12, 8)): {dt.date(1950, 1, 1)}}
+        self.assertEqual(s.find_age_mismatches(items, birth_map), {})
+
+
+class _FakeQueryJob:
+    """BigQuery 쿼리 결과 흉내 (result()로 dict 행 목록 반환)"""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def result(self):
+        return self._rows
+
+
+class _FakeBQ:
+    """쿼리 호출을 기록하고 미리 정한 행을 돌려주는 BigQuery 클라이언트 대역"""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.calls = 0
+
+    def query(self, sql, job_config=None):
+        self.calls += 1
+        return _FakeQueryJob(self._rows)
+
+
+class TransferTimeMatchTest(unittest.TestCase):
+    """2.3 신청 시각 기준 이관 유입 경로 매칭 테스트"""
+
+    def test_2_3_일자_칸의_시각을_KST로_읽는다(self):
+        """'2026.12.07 00:53' 형식의 2.3 일자 칸에서 시각을 얻는다"""
+        parsed = s.parse_review_datetime("2026.12.07 00:53")
+        self.assertEqual(parsed.replace(tzinfo=None), dt.datetime(2026, 12, 7, 0, 53))
+        self.assertEqual(parsed.utcoffset(), dt.timedelta(hours=9))
+        self.assertIsNone(s.parse_review_datetime("2026.12.07"))
+
+    def test_2_3_이관_목록에_신청_시각이_포함된다(self):
+        """find_review_transfers 결과에 applied_at이 들어간다"""
+        review = [
+            ["", "지원일자", "이름", "서류 사유", "이관여부"],
+            ["", "2026.12.07 00:53", "이정석", "이관", "O"],
+        ]
+        found = s.scan_review_transfers(review)
+        self.assertEqual(found[0]["name"], "이정석")
+        self.assertEqual(found[0]["applied_at"].replace(tzinfo=None), dt.datetime(2026, 12, 7, 0, 53))
+        # 기존 함수는 신청 시각 없이 (이름, 신청일)만 돌려준다
+        self.assertEqual(s.find_review_transfers(review), [{"name": "이정석", "apply_date": dt.date(2026, 12, 7)}])
+
+    def test_후보가_한_명이면_채택한다(self):
+        """±10분 안 GA 사용자가 한 명이면 출발 과정 유입 정보를 반환한다"""
+        applied_at = dt.datetime(2026, 12, 7, 0, 53, tzinfo=s.KST)
+        bq = _FakeBQ([{"user_pseudo_id": "p1", "session_source": "meta", "session_medium": "da",
+                       "session_campaign": "conversion_edata_asc", "session_content": "x", "session_term": "(not set)"}])
+        match, reason = s.fetch_origin_match_by_time(bq, "이정석", applied_at, "EDATA")
+        self.assertEqual(reason, "")
+        self.assertEqual(match["session_source"], "meta")
+        self.assertEqual(match["name"], "이정석")
+        self.assertEqual(match["db_submitted_at"], "2026-12-07")
+
+    def test_후보가_없거나_여럿이면_채택하지_않는다(self):
+        """후보 0명 또는 2명 이상이면 자동으로 정하지 않는다"""
+        applied_at = dt.datetime(2026, 12, 7, 0, 53, tzinfo=s.KST)
+        match, reason = s.fetch_origin_match_by_time(_FakeBQ([]), "이정석", applied_at, "EDATA")
+        self.assertIsNone(match)
+        self.assertIn("찾지 못함", reason)
+        two = [{"user_pseudo_id": "a", "session_source": "meta"}, {"user_pseudo_id": "b", "session_source": "google"}]
+        match, reason = s.fetch_origin_match_by_time(_FakeBQ(two), "이정석", applied_at, "EDATA")
+        self.assertIsNone(match)
+        self.assertIn("특정 불가", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
