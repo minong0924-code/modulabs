@@ -17,17 +17,25 @@ import sys
 import tomllib
 from pathlib import Path
 
+import gspread
 import psycopg
 from google.cloud import bigquery
 from google.oauth2.service_account import Credentials
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src import registry  # noqa: E402
+from src.config import COURSE_MAPPING, COURSES, RECRUITING_COHORTS  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("sync_applicants_from_db")
 
 BQ_PROJECT = "modulabs-ga-workspace"
 BQ_SCOPES = ["https://www.googleapis.com/auth/bigquery"]
+SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
+# PG 과정 코드 전체 목록 (운영 설정에서 DB 추출을 끈 과정은 제외). LLM-ENGR은 현행 코드, PRIVATE-AI는 구 코드
+DEFAULT_COURSE_CODES = ["ENGR", "RESEARCH", "EDATA", "ELLM", "EGIGAE", "AI-DATA", "AI-AGENT", "LLM-ENGR", "PRIVATE-AI"]
 ENV_PATH = PROJECT_ROOT / ".env"
 SECRETS_PATH = PROJECT_ROOT / ".streamlit" / "secrets.toml"
 TABLE_ID = f"{BQ_PROJECT}.Modulabs_internal_DB.KDT_Daily_Apply"
@@ -55,7 +63,7 @@ WHERE p.name IS NOT NULL
   AND p.birth IS NOT NULL
   AND p.submitted_at >= '2026-01-01'
   AND (p.submitted_at AT TIME ZONE 'Asia/Seoul')::date < (now() AT TIME ZONE 'Asia/Seoul')::date
-  AND p.course IN ('ENGR','RESEARCH','EDATA','ELLM','EGIGAE','AI-DATA','AI-AGENT','PRIVATE-AI')
+  AND p.course IN (__COURSE_CODES__)
 ORDER BY p.submitted_at ASC
 """
 
@@ -90,11 +98,31 @@ def load_gcp_info():
     return dict(secrets["gcp_service_account"])
 
 
-def fetch_from_db(env):
+def course_codes_to_extract(gs_client):
+    """운영 설정을 반영한 PG 과정 코드 목록을 돌려줍니다. 설정 시트가 없으면 전체 코드를 씁니다.
+
+    Args:
+        gs_client: gspread 클라이언트 (설정 시트 읽기용)
+
+    Returns:
+        PG 과정 코드 목록
+    """
+    if registry.REGISTRY_SHEET_ID:
+        entries = registry.read_entries(gs_client, registry.REGISTRY_SHEET_ID)
+        if entries is not None:
+            registry.apply_registry(COURSES, RECRUITING_COHORTS, entries)
+        else:
+            logger.warning("운영 설정 시트를 읽지 못해 전체 과정 코드로 추출합니다")
+    return [code for code in DEFAULT_COURSE_CODES
+            if COURSE_MAPPING.get(code) is None or registry.course_step_enabled(COURSE_MAPPING[code], "db_extract")]
+
+
+def fetch_from_db(env, course_codes):
     """PostgreSQL에서 추출 쿼리를 실행해 행 목록을 반환합니다.
 
     Args:
         env: PG_* 접속 정보 dict
+        course_codes: 추출할 PG 과정 코드 목록
 
     Returns:
         행마다 BigQuery 적재용 dict 목록 (apply_id 중복 제거)
@@ -107,7 +135,8 @@ def fetch_from_db(env):
         with conn.cursor() as cur:
             # 기존 BigQuery 데이터는 한국 시각으로 저장되어 있으므로 접속 시간대를 한국 시간으로 맞춤
             cur.execute("SET TIME ZONE 'Asia/Seoul'")
-            cur.execute(EXTRACT_SQL)
+            codes_sql = ", ".join(f"'{code}'" for code in course_codes)
+            cur.execute(EXTRACT_SQL.replace("__COURSE_CODES__", codes_sql))
             columns = [c.name for c in cur.description]
             for values in cur.fetchall():
                 row = dict(zip(columns, values))
@@ -153,7 +182,10 @@ def main():
     credentials = Credentials.from_service_account_info(load_gcp_info(), scopes=BQ_SCOPES)
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=credentials)
 
-    db_rows = fetch_from_db(env)
+    gs_client = gspread.authorize(Credentials.from_service_account_info(load_gcp_info(), scopes=SHEETS_SCOPES))
+    course_codes = course_codes_to_extract(gs_client)
+    logger.info("추출 과정 코드: %s", ", ".join(course_codes))
+    db_rows = fetch_from_db(env, course_codes)
     existing = fetch_existing_apply_ids(bq_client)
     new_rows = [r for r in db_rows if r["apply_id"] not in existing]
     logger.info("BigQuery 기존 %d건, 새로 추가할 신청 %d건", len(existing), len(new_rows))

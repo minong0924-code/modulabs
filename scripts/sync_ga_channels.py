@@ -38,7 +38,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # 같은 폴더의 DB 추출 모듈(sync_applicants_from_db)을 import하기 위해 scripts 폴더도 경로에 추가
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from src.config import COURSE_MAPPING, COURSES  # noqa: E402
+from src.config import COURSE_MAPPING, COURSES, RECRUITING_COHORTS  # noqa: E402
+from src import registry  # noqa: E402
 from sync_applicants_from_db import EXTRACT_SQL, ENV_PATH, load_env  # noqa: E402
 
 # PG 기준 명단 조회: DB 추출 조건과 같되, 생년월일이 없는 신청자도 포함 (연령대만 비움)
@@ -965,6 +966,24 @@ def needs_birth_check(course_id, semester, name, birth):
     return not birth and (course_id, semester, name) not in BIRTH_CONFIRMED_MISSING
 
 
+def apply_registry_from_sheet(gs_client):
+    """운영 설정 시트가 있으면 기수 활성·작업 설정을 읽어 COURSES에 반영합니다.
+
+    설정 시트가 없거나 읽지 못하면 정적 설정(config)을 그대로 쓰고, 모든 기수를 실행합니다.
+
+    Args:
+        gs_client: gspread 클라이언트
+    """
+    if not registry.REGISTRY_SHEET_ID:
+        return
+    entries = registry.read_entries(gs_client, registry.REGISTRY_SHEET_ID)
+    if entries is None:
+        logger.warning("운영 설정 시트를 읽지 못해 정적 설정으로 실행합니다")
+        return
+    registry.apply_registry(COURSES, RECRUITING_COHORTS, entries)
+    logger.info("운영 설정 반영: 기수 %d건", len(entries))
+
+
 def main():
     """CLI 진입점: 기본 정보는 바로, 유입 정보는 GA가 준비된 날짜만 과정별 시트에 기록합니다."""
     parser = argparse.ArgumentParser(description="BigQuery 매칭 결과를 과정별 시트에 기록")
@@ -989,6 +1008,7 @@ def main():
 
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=get_credentials(BQ_SCOPES))
     gs_client = gspread.authorize(get_credentials(SHEETS_SCOPES))
+    apply_registry_from_sheet(gs_client)
     ensure_log_table(bq_client)
 
     days = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
@@ -1022,6 +1042,9 @@ def main():
         cohort = COURSES.get(course_id, {}).get("cohorts", {}).get(semester)
         if cohort is None:
             logger.warning("config에 없는 기수: %s %s기 (%d건)", course_id, semester, len(people))
+            continue
+        if not registry.step_enabled(course_id, semester, "sheet_sync"):
+            logger.info("운영 설정에서 제외된 기수라 시트 기록을 건너뜁니다: %s %s기", course_id, semester)
             continue
 
         label = f"{course_id} {semester}기"
@@ -1096,6 +1119,8 @@ def main():
     # 이관 인원 확인: 명단 기간과 무관하게 모든 과정·기수 시트를 훑어 매일 메일에 포함
     for course_id, course in COURSES.items():
         for semester, cohort in sorted(course.get("cohorts", {}).items()):
+            if not registry.step_enabled(course_id, semester, "sheet_sync"):
+                continue
             label = f"{course_id} {semester}기"
             try:
                 values = read_sheet_values_with_retry(gs_client, cohort)

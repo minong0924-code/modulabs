@@ -44,7 +44,8 @@ from src.config import (
     RECRUITING_COHORTS,
 )
 from src.data_loader import load_applicants, load_apply_raw
-from src.sheets_client import get_ad_sheet_date_range, get_sheet_data
+from src import registry
+from src.sheets_client import get_ad_sheet_date_range, get_sheet_data, get_sheets_client
 from src.inflow_loader import (
     comparison_periods,
     daily_totals,
@@ -302,6 +303,20 @@ if st.sidebar.button("🔄 데이터 새로고침"):
     st.rerun()
 st.sidebar.markdown("---")
 
+@st.cache_data(ttl=60, show_spinner=False)
+def load_registry_entries():
+    """운영 설정 시트의 기수 항목을 읽습니다 (1분 캐시). 설정 시트가 없거나 읽지 못하면 None."""
+    if not registry.REGISTRY_SHEET_ID:
+        return None
+    client = get_sheets_client(readonly=True)
+    return registry.read_entries(client, registry.REGISTRY_SHEET_ID) if client else None
+
+
+# 운영 설정 시트가 있으면 기수 등록·활성 설정을 config에 반영합니다 (없으면 정적 설정 그대로)
+_registry_entries = load_registry_entries()
+if _registry_entries is not None:
+    registry.apply_registry(COURSES, RECRUITING_COHORTS, _registry_entries)
+
 course_type = st.sidebar.radio("과정 유형 선택", ("실업자 과정", "재직자 과정"))
 # 과정 유형별 기본(맨 앞) 과정: 실업자는 AI에이전트, 재직자는 데이터
 FIRST_COURSE_BY_TYPE = {"unemployed": "ai_agent", "employed": "data_analysis"}
@@ -388,8 +403,8 @@ else:
     st.sidebar.success(f"✅ {selected_course['name']} {selected_cohort}기 데이터 로드 완료")
 
 # '설정·지표 정의' 탭은 숨김 처리했습니다 (render_settings 함수는 필요 시 다시 연결할 수 있도록 남겨 둠)
-tab_overview, tab_media, tab_weekly, tab_daily = st.tabs(
-    ["📈 종합 현황", "🧩 매체별 현황", "📅 주차별 현황", "📆 일자별 현황"]
+tab_overview, tab_media, tab_weekly, tab_daily, tab_settings = st.tabs(
+    ["📈 종합 현황", "🧩 매체별 현황", "📅 주차별 현황", "📆 일자별 현황", "⚙️ 운영 설정"]
 )
 
 
@@ -1059,3 +1074,62 @@ def render_settings():
     )
 
 
+
+
+# ---------------------------------------------------------------------------
+# ⚙️ 운영 설정
+# ---------------------------------------------------------------------------
+
+REGISTRY_FLAG_COLUMNS = {
+    "active": "활성 (끄면 읽기·작업 제외)",
+    "db_extract": "DB 추출",
+    "sheet_sync": "2.2·2.3 시트 기록",
+    "ad_update": "2.1 유입현황 업데이트",
+    "recruiting": "모집 중 (대시보드 기본 기수)",
+}
+
+
+def render_registry_settings():
+    """기수 등록과 기수별 작업 체크(활성·DB 추출·시트 기록·2.1 업데이트)를 운영 설정 시트에 저장합니다."""
+    st.subheader("운영 설정: 기수 등록과 작업 관리")
+    st.caption("활성을 끈 기수는 시트 읽기·DB 추출·2.1 업데이트에서 빠져 동기화가 빨라집니다. "
+               "행을 추가하면 신규 기수를 등록합니다 (활성이면 시트 URL 필요).")
+    if not registry.REGISTRY_SHEET_ID:
+        st.warning("설정 저장용 시트가 아직 연결되지 않았습니다. src/registry.py의 REGISTRY_SHEET_ID를 입력해주세요.")
+        return
+    entries = load_registry_entries()
+    if entries is None:
+        st.error("운영 설정 시트를 읽지 못했습니다. 시트 공유 권한(서비스 계정 편집자)을 확인해주세요.")
+        return
+
+    frame = pd.DataFrame(entries, columns=registry.COLUMNS)
+    column_config = {name: st.column_config.CheckboxColumn(label) for name, label in REGISTRY_FLAG_COLUMNS.items()}
+    column_config["sheet_id"] = st.column_config.TextColumn("시트 URL 또는 ID", width="large")
+    column_config["updated_at"] = st.column_config.TextColumn("저장 시각", disabled=True)
+    edited = st.data_editor(
+        frame, num_rows="dynamic", hide_index=True, key="registry_editor",
+        column_config=column_config, use_container_width=True,
+    )
+
+    if st.button("설정 저장", type="primary", key="registry_save"):
+        rows = edited.reindex(columns=registry.COLUMNS).fillna("").astype(str).values.tolist()
+        clean = registry.values_to_entries([registry.COLUMNS] + rows)
+        problems = [f"{e['course_id']} {e['cohort']}기: 활성인데 시트 ID가 없습니다"
+                    for e in clean if e["active"] and not e["sheet_id"]]
+        if problems:
+            st.error("저장하지 않았습니다.\n\n" + "\n".join(f"- {p}" for p in problems))
+            return
+        client = get_sheets_client(readonly=False)
+        if client is None:
+            return
+        try:
+            registry.write_entries(client, registry.REGISTRY_SHEET_ID, clean)
+        except Exception as error:  # 쓰기 실패는 화면에 알리고 캐시를 건드리지 않습니다
+            st.error(f"저장에 실패했습니다: {error}. 시트를 서비스 계정에 편집자로 공유했는지 확인해주세요.")
+            return
+        load_registry_entries.clear()
+        st.success(f"{len(clean)}개 기수를 저장했습니다. 1분 안에 모든 화면에 반영됩니다.")
+
+
+with tab_settings:
+    render_registry_settings()
