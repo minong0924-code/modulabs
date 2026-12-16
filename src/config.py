@@ -49,6 +49,11 @@ COURSES = {
                 "sheet_id": "1jDwsfkHQpgSZSc1XcDQg-bW6oWC_GEllL_AWNWddR6c",
                 "sheet_name": "2.2 일자별 신청현황",
                 "header_row": DEFAULT_HEADER_ROW
+            },
+            5: {
+                "sheet_id": "1q2p_3aeQtPJdGhRG_25B5BkONE8EsTbTca3iuQ4u2hk",
+                "sheet_name": "2.2 일자별 신청현황",
+                "header_row": DEFAULT_HEADER_ROW
             }
         }
     },
@@ -230,11 +235,8 @@ COHORT_SETTINGS = {
 
 # 현재 모집 중인 (과정ID, 기수). 대시보드의 과정·기수 선택과 과정 비교 표는 이 목록만 보여 줍니다.
 RECRUITING_COHORTS = [
-    ("ai_agent", 4),
+    ("ai_agent", 5),
     ("ai_data_intel", 3),
-    ("ai_researcher", 20),
-    ("private_ai", 2),
-    ("data_analysis", 10),
 ]
 
 # 광고비 부가세·수수료 포함 여부 (2.1 시트 비용 열 기준). 현재 대행사 raw의 'VAT포함, 마크업포함' 금액을 사용.

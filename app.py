@@ -44,7 +44,7 @@ from src.config import (
     RECRUITING_COHORTS,
 )
 from src.data_loader import load_applicants, load_apply_raw
-from src.sheets_client import get_ad_sheet_date_range
+from src.sheets_client import get_ad_sheet_date_range, get_sheet_data
 from src.inflow_loader import (
     comparison_periods,
     daily_totals,
@@ -121,15 +121,17 @@ def load_cohort_bundle(course_id: str, semester: int) -> dict:
     sheet_id = cohort.get("sheet_id", "").strip()
     raw = load_applicants(sheet_id, cohort["sheet_name"], cohort.get("header_row", 4)) if sheet_id else pd.DataFrame()
     if sheet_id and raw.empty:
-        # 예외를 던지면 Streamlit이 이 결과를 캐시하지 않으므로, 일시적 API 오류가 5분간 고정되지 않습니다
-        raise RuntimeError(f"{COURSES[course_id]['name']} {semester}기 지원자 시트를 읽지 못했습니다")
+        # 시트 읽기 자체가 실패(None)했을 때만 예외를 던집니다. 예외는 Streamlit이 이 결과를 캐시하지 않게 하므로
+        # 일시적 API 오류가 5분간 고정되지 않습니다. 시트는 읽혔지만 신청자가 아직 없는 기수(신규 기수)는 빈 묶음으로 둡니다
+        if get_sheet_data(sheet_id, cohort["sheet_name"], cohort.get("header_row", 4)) is None:
+            raise RuntimeError(f"{COURSES[course_id]['name']} {semester}기 지원자 시트를 읽지 못했습니다")
     inflow_long = load_inflow(course_id, semester)
     snapshot = inflow_long["snapshot_at"].max() if not inflow_long.empty and "snapshot_at" in inflow_long.columns else None
     # 지원서 RAW(읽기 전용)에서 전화번호를 받아 이름+전화번호가 같은 중복 지원을 한 사람으로 묶습니다
     apps = attach_phone(prepare_applicants(raw), load_apply_raw(sheet_id))
     apps, same_person_dropped = drop_same_person_duplicates(apps)
     return {"apps": apps, "wide": to_wide(inflow_long), "snapshot": snapshot,
-            "same_person_dropped": same_person_dropped}
+            "same_person_dropped": same_person_dropped, "sheet_empty": raw.empty}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -378,7 +380,10 @@ else:
 st.sidebar.markdown("---")
 st.sidebar.caption(f"기준 시각 {now_kst:%Y-%m-%d %H:%M}")
 if apps.empty:
-    st.sidebar.warning("지원자 데이터를 불러오지 못했습니다.")
+    if bundle.get("sheet_empty"):
+        st.sidebar.info("신청자 데이터 없음 (시트 읽기는 정상)")
+    else:
+        st.sidebar.warning("지원자 데이터를 불러오지 못했습니다.")
 else:
     st.sidebar.success(f"✅ {selected_course['name']} {selected_cohort}기 데이터 로드 완료")
 
@@ -392,12 +397,20 @@ tab_overview, tab_media, tab_weekly, tab_daily = st.tabs(
 # 📈 종합 현황
 # ---------------------------------------------------------------------------
 
+def show_empty_applicants(bundle: dict):
+    """지원자가 없을 때 안내합니다. 시트는 읽혔지만 신청 행이 없는 신규 기수는 안내 문구만 표시합니다."""
+    if bundle.get("sheet_empty"):
+        st.info("아직 2.2 시트에 신청자 데이터가 없습니다. 신청이 기록되면 자동으로 표시됩니다.")
+    else:
+        st.error("지원자 데이터를 불러올 수 없습니다. 시트 공유 권한과 시트 이름을 확인해주세요.")
+
+
 def render_overview():
     """과정·기수 누적 현황, 목표, 예산·CPA, 매체·사유 표를 그립니다."""
     st.subheader(f"{selected_course['name']} {selected_cohort}기 종합 현황")
     render_data_status(bundle, cov_start, cov_end, now_kst)
     if apps.empty:
-        st.error("지원자 데이터를 불러올 수 없습니다. 시트 공유 권한과 시트 이름을 확인해주세요.")
+        show_empty_applicants(bundle)
         return
 
     if bundle.get("same_person_dropped"):
@@ -527,7 +540,7 @@ def render_media():
     st.subheader(f"{selected_course['name']} {selected_cohort}기 매체별 현황")
     render_data_status(bundle, cov_start, cov_end, now_kst)
     if apps.empty:
-        st.error("지원자 데이터를 불러올 수 없습니다. 시트 공유 권한과 시트 이름을 확인해주세요.")
+        show_empty_applicants(bundle)
         return
 
     st.markdown("#### 🧭 매체별 전형 현황")

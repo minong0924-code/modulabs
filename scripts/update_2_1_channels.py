@@ -289,4 +289,7 @@ def main():
             print(f"{cid} {sem}기 건너뜀: {type(e).__name__} {str(e)[:120]}", flush=True)
 
 
-main()
+
+if __name__ == "__main__":
+    # 모듈을 import만 해도 전체 기수가 실행되지 않도록 진입점에서만 실행합니다
+    main()
