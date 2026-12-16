@@ -46,7 +46,7 @@ from src.config import (
 from src.data_loader import load_applicants, load_apply_raw
 from src import registry
 from src.inflow_loader import get_bigquery_client
-from src.sheets_client import get_ad_sheet_date_range, get_sheet_data
+from src.sheets_client import get_ad_sheet_date_range, get_sheet_data, get_sheets_client
 from src.inflow_loader import (
     comparison_periods,
     daily_totals,
@@ -1079,53 +1079,174 @@ def render_settings():
 # ⚙️ 운영 설정
 # ---------------------------------------------------------------------------
 
-REGISTRY_FLAG_COLUMNS = {
-    "active": "활성 (끄면 읽기·작업 제외)",
+REGISTRY_STEP_COLUMNS = {
+    "active": "활성",
     "db_extract": "DB 추출",
     "sheet_sync": "2.2·2.3 시트 기록",
     "ad_update": "2.1 유입현황 업데이트",
-    "recruiting": "모집 중 (대시보드 기본 기수)",
+    "recruiting": "모집 중",
 }
+REGISTRY_STEP_HELP = {
+    "active": "끄면 이 기수는 시트 읽기·DB 추출·시트 기록·2.1 업데이트·모집 중 표시가 모두 꺼집니다. 대시보드 목록에는 남습니다.",
+    "db_extract": "PG 신청 데이터를 BigQuery에 적재합니다. 과정 단위로 실행되므로 같은 과정의 다른 기수에도 영향을 줍니다.",
+    "sheet_sync": "GA 유입 채널·소재·캠페인과 이관 정보를 2.2 시트에 기록합니다. 끄면 이 기수 시트를 읽지도 않아 배치가 빨라집니다.",
+    "ad_update": "2.1 일자별 유입현황의 광고비·노출·클릭과 GA 지표를 갱신합니다. 끄면 새 광고비가 이 기수 2.1 시트에 들어가지 않습니다.",
+    "recruiting": "대시보드를 열 때 기본으로 선택되는 기수입니다. 과정 비교 표에도 이 기수만 나옵니다.",
+}
+NEW_COURSE_LABEL = "＋ 새 과정 직접 입력"
+
+
+def registry_course_choices() -> dict:
+    """등록된 과정명 → (과정 ID, 과정 유형) 목록을 돌려줍니다 (드롭다운용)."""
+    return {course["name"]: (cid, course["type"]) for cid, course in COURSES.items()}
+
+
+def registry_type_label(course_type: str) -> str:
+    """과정 유형 코드를 화면 표기로 바꿉니다."""
+    return "재직자" if course_type == "employed" else "실업자"
+
+
+@st.dialog("신규 과정·기수 등록")
+def register_cohort_dialog():
+    """과정명을 고르면 과정 ID·유형이 채워지고, 시트 URL로 탭과 헤더 행을 자동으로 찾아 등록합니다."""
+    st.caption("과정명을 고르면 과정 ID와 유형이 자동으로 채워집니다. 시트 URL을 넣고 '시트 확인'을 누르면 탭 이름과 헤더 행을 찾습니다.")
+    choices = registry_course_choices()
+    picked = st.selectbox("과정명", list(choices) + [NEW_COURSE_LABEL], key="reg_course_name")
+    if picked == NEW_COURSE_LABEL:
+        course_id = st.text_input("과정 ID (영문·숫자·밑줄, 예: ai_newcourse)", key="reg_new_id").strip()
+        course_name = st.text_input("과정명", key="reg_new_name").strip()
+        course_type = st.selectbox("과정 유형", ["unemployed", "employed"], key="reg_new_type",
+                                   format_func=registry_type_label)
+    else:
+        course_id, course_type = choices[picked]
+        course_name = picked
+        st.caption(f"과정 ID `{course_id}` · 유형 {registry_type_label(course_type)}")
+
+    cohort = st.number_input("기수", min_value=1, step=1, key="reg_cohort")
+    url = st.text_input("시트 URL 또는 ID", key="reg_url")
+    if st.button("시트 확인", key="reg_detect"):
+        client = get_sheets_client(readonly=True)
+        st.session_state["reg_layout"] = (registry.detect_sheet_layout(client, url) if client
+                                          else {"ok": False, "sheet_id": "", "message": "Google 연결 정보가 없습니다"})
+    layout = st.session_state.get("reg_layout")
+    sheet_id = registry.parse_sheet_id(url)
+    if layout and layout.get("sheet_id") == sheet_id and sheet_id:
+        (st.success if layout["ok"] else st.error)(layout["message"])
+    else:
+        layout = None
+        st.info("시트 URL을 넣고 '시트 확인'을 누르세요.")
+
+    sheet_name = st.text_input("탭 이름", value=(layout or {}).get("sheet_name") or registry.DEFAULT_SHEET_NAME,
+                               key=f"reg_tab_{sheet_id}")
+    header_row = st.number_input("헤더 행", min_value=1, step=1,
+                                 value=int((layout or {}).get("header_row") or registry.DEFAULT_HEADER_ROW),
+                                 key=f"reg_header_{sheet_id}")
+    st.markdown("**초기 설정**")
+    flags = {
+        "active": st.checkbox(REGISTRY_STEP_COLUMNS["active"], value=True, key="reg_active", help=REGISTRY_STEP_HELP["active"]),
+        "db_extract": st.checkbox(REGISTRY_STEP_COLUMNS["db_extract"], value=True, key="reg_db", help=REGISTRY_STEP_HELP["db_extract"]),
+        "sheet_sync": st.checkbox(REGISTRY_STEP_COLUMNS["sheet_sync"], value=True, key="reg_sync", help=REGISTRY_STEP_HELP["sheet_sync"]),
+        "ad_update": st.checkbox(REGISTRY_STEP_COLUMNS["ad_update"], value=True, key="reg_ad", help=REGISTRY_STEP_HELP["ad_update"]),
+        "recruiting": st.checkbox(REGISTRY_STEP_COLUMNS["recruiting"], value=False, key="reg_recruit", help=REGISTRY_STEP_HELP["recruiting"]),
+    }
+
+    if st.button("등록", type="primary", key="reg_submit"):
+        problems = []
+        if not course_id or not course_name:
+            problems.append("과정 ID와 과정명을 입력해주세요")
+        if layout is None or not layout["ok"]:
+            problems.append("시트 확인을 먼저 완료해주세요")
+        entries = load_registry_entries()
+        if entries is None:
+            problems.append("운영 설정 테이블을 읽지 못해 저장할 수 없습니다")
+        if problems:
+            st.error("\n".join(f"- {p}" for p in problems))
+            return
+        new_entry = {
+            "course_id": course_id, "course_name": course_name, "course_type": course_type, "cohort": int(cohort),
+            "sheet_id": sheet_id, "sheet_name": sheet_name.strip() or registry.DEFAULT_SHEET_NAME,
+            "header_row": int(header_row), "recruiting": flags.pop("recruiting"), "updated_at": "", **flags,
+        }
+        clean, notes, errors = registry.normalize_entries([new_entry])
+        if errors:
+            st.error("\n".join(errors))
+            return
+        registry.write_entries(get_bigquery_client(), registry.upsert_entry(entries, clean[0]))
+        load_registry_entries.clear()
+        st.session_state.pop("reg_layout", None)
+        st.session_state["registry_flash"] = f"{course_name} {cohort}기를 등록했습니다."
+        st.rerun()
 
 
 def render_registry_settings():
-    """기수 등록과 기수별 작업 체크(활성·DB 추출·시트 기록·2.1 업데이트)를 운영 설정 시트에 저장합니다."""
-    st.subheader("운영 설정: 기수 등록과 작업 관리")
-    st.caption("활성을 끈 기수는 시트 읽기·DB 추출·2.1 업데이트에서 빠져 동기화가 빨라집니다. "
-               "행을 추가하면 신규 기수를 등록합니다 (활성이면 시트 URL 또는 ID 필요).")
+    """운영 설정 표: 과정명 옆에 작업 체크를 두고, 저장·등록·삭제를 한 화면에서 처리합니다."""
+    st.subheader("운영 설정")
+    if st.session_state.get("registry_flash"):
+        st.success(st.session_state.pop("registry_flash"))
+    head_left, head_right = st.columns([4, 1])
+    head_left.caption("체크를 바꾼 뒤 '변경 저장'을 누르면 배치 작업과 대시보드에 반영됩니다. "
+                      "활성을 끄면 아래 항목도 함께 꺼집니다.")
+    if head_right.button("＋ 신규 과정·기수 등록", type="primary", use_container_width=True):
+        register_cohort_dialog()
+
     entries = load_registry_entries()
     if entries is None:
-        st.error("운영 설정 테이블을 읽지 못했습니다. 테이블이 없거나 BigQuery 권한을 확인해주세요.")
+        st.error("운영 설정 테이블을 읽지 못했습니다. 테이블 존재 여부와 BigQuery 권한을 확인해주세요.")
+        return
+    if not entries:
+        st.info("등록된 기수가 없습니다. '신규 과정·기수 등록'으로 추가해주세요.")
         return
 
-    frame = pd.DataFrame(entries, columns=registry.COLUMNS)
-    column_config = {name: st.column_config.CheckboxColumn(label) for name, label in REGISTRY_FLAG_COLUMNS.items()}
-    column_config["sheet_id"] = st.column_config.TextColumn("시트 URL 또는 ID", width="large")
-    column_config["updated_at"] = st.column_config.TextColumn("저장 시각", disabled=True)
+    rows = sorted(entries, key=lambda e: (e["course_name"], -e["cohort"]))
+    frame = pd.DataFrame(rows)
+    column_config = {
+        "course_name": st.column_config.TextColumn("과정명", disabled=True),
+        "cohort": st.column_config.NumberColumn("기수", disabled=True, format="%d기"),
+        "sheet_id": st.column_config.TextColumn("시트 ID", disabled=True, width="medium"),
+        "updated_at": st.column_config.TextColumn("저장 시각", disabled=True),
+    }
+    for name, label in REGISTRY_STEP_COLUMNS.items():
+        column_config[name] = st.column_config.CheckboxColumn(label, help=REGISTRY_STEP_HELP[name])
+    order = ["course_name", "cohort", "active", "db_extract", "sheet_sync", "ad_update", "recruiting",
+             "sheet_id", "updated_at"]
     edited = st.data_editor(
-        frame, num_rows="dynamic", hide_index=True, key="registry_editor",
-        column_config=column_config, use_container_width=True,
+        frame, hide_index=True, column_order=order, column_config=column_config,
+        disabled=[c for c in frame.columns if c not in REGISTRY_STEP_COLUMNS], key="registry_table",
+        use_container_width=True,
     )
 
-    if st.button("설정 저장", type="primary", key="registry_save"):
-        rows = edited.reindex(columns=registry.COLUMNS).fillna("").astype(str).values.tolist()
-        clean = registry.values_to_entries([registry.COLUMNS] + rows)
-        problems = [f"{e['course_id']} {e['cohort']}기: 활성인데 시트 ID가 없습니다"
-                    for e in clean if e["active"] and not e["sheet_id"]]
-        if problems:
-            st.error("저장하지 않았습니다.\n\n" + "\n".join(f"- {p}" for p in problems))
-            return
-        client = get_bigquery_client()
-        if client is None:
-            st.error("BigQuery 연결 정보가 없어 저장할 수 없습니다.")
-            return
-        try:
-            registry.write_entries(client, clean)
-        except Exception as error:  # 쓰기 실패는 화면에 알리고 캐시를 건드리지 않습니다
-            st.error(f"저장에 실패했습니다: {error}")
-            return
-        load_registry_entries.clear()
-        st.success(f"{len(clean)}개 기수를 저장했습니다. 1분 안에 모든 화면과 배치 작업에 반영됩니다.")
+    if st.button("변경 저장", type="primary", key="registry_save"):
+        updated = []
+        for idx, base in enumerate(rows):
+            item = dict(base)
+            for name in REGISTRY_STEP_COLUMNS:
+                item[name] = bool(edited.iloc[idx][name])
+            updated.append(item)
+        clean, notes, errors = registry.normalize_entries(updated)
+        if errors:
+            st.error("저장하지 않았습니다.\n\n" + "\n".join(f"- {e}" for e in errors))
+        else:
+            registry.write_entries(get_bigquery_client(), clean)
+            load_registry_entries.clear()
+            st.session_state["registry_flash"] = f"{len(clean)}개 기수를 저장했습니다." + (
+                "\n\n" + "\n".join(f"- {n}" for n in notes) if notes else "")
+            st.rerun()
+
+    with st.expander("각 설정이 꺼지면 어떻게 되나요?"):
+        st.markdown("\n".join(f"- **{REGISTRY_STEP_COLUMNS[name]}**: {REGISTRY_STEP_HELP[name]}"
+                              for name in REGISTRY_STEP_COLUMNS))
+
+    with st.expander("기수 삭제"):
+        st.caption("삭제하면 이 기수는 대시보드 목록과 배치 작업에서 빠집니다. 시트 파일은 지워지지 않습니다.")
+        options = {f"{e['course_name']} {e['cohort']}기": (e["course_id"], e["cohort"]) for e in rows}
+        pick = st.selectbox("삭제할 기수", list(options), key="registry_delete_pick")
+        confirm = st.checkbox("이 기수를 삭제하는 것을 확인했습니다", key="registry_delete_confirm")
+        if st.button("선택한 기수 삭제", disabled=not confirm, key="registry_delete_btn"):
+            remaining = registry.delete_entries(entries, {options[pick]})
+            registry.write_entries(get_bigquery_client(), remaining)
+            load_registry_entries.clear()
+            st.session_state["registry_flash"] = f"{pick}을(를) 삭제했습니다."
+            st.rerun()
 
 
 with tab_settings:

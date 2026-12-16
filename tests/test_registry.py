@@ -86,6 +86,51 @@ class ApplyRegistryTest(unittest.TestCase):
         self.assertTrue(seeds[0]["db_extract"])
 
 
+class ManageEntriesTest(unittest.TestCase):
+    """저장 전 정리·추가·삭제"""
+
+    def entry(self, **kw):
+        base = {"course_id": "ai_agent", "course_name": "AI에이전트", "course_type": "unemployed", "cohort": 6,
+                "sheet_id": "S6", "sheet_name": r.DEFAULT_SHEET_NAME, "header_row": 4, "active": True,
+                "db_extract": True, "sheet_sync": True, "ad_update": True, "recruiting": True, "updated_at": ""}
+        base.update(kw)
+        return base
+
+    def test_inactive_turns_off_steps(self):
+        """비활성으로 바꾸면 작업 단계와 모집 중 설정도 실제로 꺼진다"""
+        clean, notes, errors = r.normalize_entries([self.entry(active=False)])
+        self.assertFalse(any(clean[0][name] for name in (*r.STEPS, "recruiting")))
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(errors, [])
+
+    def test_active_requires_sheet(self):
+        """활성 기수는 시트 ID가 있어야 저장된다"""
+        _, _, errors = r.normalize_entries([self.entry(sheet_id="")])
+        self.assertEqual(len(errors), 1)
+
+    def test_upsert_and_delete(self):
+        """같은 기수는 덮어쓰고, 삭제는 키로 지운다"""
+        entries = [self.entry(sheet_id="OLD")]
+        entries = r.upsert_entry(entries, self.entry(sheet_id="NEW"))
+        self.assertEqual([e["sheet_id"] for e in entries], ["NEW"])
+        self.assertEqual(r.delete_entries(entries, {("ai_agent", 6)}), [])
+
+    def test_deleted_cohort_removed_from_courses(self):
+        """레지스트리에서 지운 기수는 과정 목록에서도 빠진다"""
+        courses = {"ai_agent": {"name": "AI에이전트", "type": "unemployed", "cohorts": {
+            4: {"sheet_id": "A", "sheet_name": "2.2 일자별 신청현황", "header_row": 4},
+            5: {"sheet_id": "B", "sheet_name": "2.2 일자별 신청현황", "header_row": 4}}}}
+        r.apply_registry(courses, [], [self.entry(course_id="ai_agent", cohort=5, sheet_id="B")])
+        self.assertEqual(list(courses["ai_agent"]["cohorts"]), [5])
+
+    def test_empty_entries_keep_static(self):
+        """설정 목록이 비어 있으면 정적 설정을 건드리지 않는다"""
+        courses = {"ai_agent": {"name": "AI에이전트", "type": "unemployed", "cohorts": {
+            4: {"sheet_id": "A", "sheet_name": "2.2 일자별 신청현황", "header_row": 4}}}}
+        r.apply_registry(courses, [], [])
+        self.assertEqual(list(courses["ai_agent"]["cohorts"]), [4])
+
+
 class CourseStepTest(unittest.TestCase):
     """과정 단위 단계 판단"""
 

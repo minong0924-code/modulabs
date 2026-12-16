@@ -141,7 +141,16 @@ def apply_registry(courses, recruiting, entries):
         recruiting: config.RECRUITING_COHORTS (제자리 갱신)
         entries: values_to_entries 결과
     """
+    if not entries:
+        # 빈 목록은 '설정 없음'과 구별할 수 없으므로 정적 설정을 그대로 둡니다 (실수로 전체가 빠지는 것을 막음)
+        return
     _state.clear()
+    seen = {(e["course_id"], e["cohort"]) for e in entries}
+    # 설정 테이블에서 삭제된 기수는 과정 목록에서도 뺍니다
+    for course_id, course in courses.items():
+        for semester in list(course.get("cohorts", {})):
+            if (course_id, semester) not in seen:
+                del course["cohorts"][semester]
     for e in entries:
         course = courses.get(e["course_id"])
         if course is None:
@@ -267,3 +276,94 @@ def write_entries(bq_client, entries, table_id=None):
         job_config=bigquery.LoadJobConfig(schema=SCHEMA, write_disposition="WRITE_TRUNCATE"),
     )
     job.result()
+
+
+def normalize_entries(entries):
+    """저장 전 설정을 정리합니다. 비활성 기수의 작업 단계는 실제 설정값에서도 꺼 둡니다.
+
+    Args:
+        entries: 기수 항목 목록
+
+    Returns:
+        (정리된 항목 목록, 안내 문구 목록, 오류 문구 목록) 튜플
+    """
+    clean, notes, errors = [], [], []
+    for e in entries:
+        item = dict(e)
+        label = f"{item['course_name'] or item['course_id']} {item['cohort']}기"
+        if item["active"]:
+            if not item["sheet_id"]:
+                errors.append(f"{label}: 활성 기수는 시트 URL 또는 ID가 필요합니다")
+        else:
+            turned_off = [name for name in (*STEPS, "recruiting") if item.get(name)]
+            if turned_off:
+                notes.append(f"{label}: 비활성이라 {', '.join(turned_off)} 설정을 함께 껐습니다")
+            for name in (*STEPS, "recruiting"):
+                item[name] = False
+        clean.append(item)
+    return clean, notes, errors
+
+
+def upsert_entry(entries, new_entry):
+    """같은 (과정ID, 기수)가 있으면 바꾸고 없으면 추가한 새 목록을 돌려줍니다.
+
+    Args:
+        entries: 기존 항목 목록
+        new_entry: 추가·수정할 항목
+
+    Returns:
+        새 항목 목록
+    """
+    key = (new_entry["course_id"], new_entry["cohort"])
+    rest = [e for e in entries if (e["course_id"], e["cohort"]) != key]
+    return rest + [new_entry]
+
+
+def delete_entries(entries, keys):
+    """(과정ID, 기수) 키 목록에 해당하는 항목을 뺀 새 목록을 돌려줍니다.
+
+    Args:
+        entries: 기존 항목 목록
+        keys: 삭제할 (과정ID, 기수) 튜플 집합
+
+    Returns:
+        새 항목 목록
+    """
+    return [e for e in entries if (e["course_id"], e["cohort"]) not in keys]
+
+
+def detect_sheet_layout(gs_client, sheet_id):
+    """시트 URL/ID에서 2.2 탭 이름과 헤더 행 번호를 찾습니다.
+
+    '2.2 일자별 신청현황' 탭을 우선 찾고, 없으면 이름에 '2.2'가 들어간 탭을 씁니다.
+    헤더 행은 위쪽 12행 안에서 '신청자 이름' 또는 '유입 채널'이 있는 행입니다.
+
+    Args:
+        gs_client: gspread 클라이언트 (읽기 가능)
+        sheet_id: 스프레드시트 ID 또는 URL
+
+    Returns:
+        {"ok": bool, "sheet_id", "sheet_name", "header_row", "message"} dict
+    """
+    sid = parse_sheet_id(sheet_id)
+    if not sid:
+        return {"ok": False, "sheet_id": "", "sheet_name": "", "header_row": None,
+                "message": "시트 URL 또는 ID 형식이 아닙니다"}
+    try:
+        book = gs_client.open_by_key(sid)
+    except Exception as error:
+        return {"ok": False, "sheet_id": sid, "sheet_name": "", "header_row": None,
+                "message": f"시트를 열 수 없습니다. 서비스 계정에 뷰어 이상으로 공유했는지 확인해주세요 ({error})"}
+    titles = [ws.title for ws in book.worksheets()]
+    tab = DEFAULT_SHEET_NAME if DEFAULT_SHEET_NAME in titles else next((t for t in titles if "2.2" in t), None)
+    if tab is None:
+        return {"ok": False, "sheet_id": sid, "sheet_name": "", "header_row": None,
+                "message": f"'2.2' 탭을 찾지 못했습니다 (탭: {', '.join(titles[:8])})"}
+    head = book.worksheet(tab).get("A1:Z12")
+    for idx, row in enumerate(head, start=1):
+        cells = {str(c).strip() for c in row}
+        if "신청자 이름" in cells or "유입 채널" in cells:
+            return {"ok": True, "sheet_id": sid, "sheet_name": tab, "header_row": idx,
+                    "message": f"'{tab}' 탭, {idx}행이 헤더입니다"}
+    return {"ok": False, "sheet_id": sid, "sheet_name": tab, "header_row": None,
+            "message": f"'{tab}' 탭의 12행 안에서 헤더('신청자 이름' 또는 '유입 채널')를 찾지 못했습니다"}
