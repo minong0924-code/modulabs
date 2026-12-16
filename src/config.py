@@ -201,7 +201,8 @@ COURSE_MAPPING = {
     "EGIGAE": "planning_dev",
     "AI-DATA": "ai_data_intel",
     "AI-AGENT": "ai_agent",
-    "PRIVATE-AI": "private_ai",
+    "LLM-ENGR": "private_ai",  # LLM 엔지니어 과정 (2026-11-26 랜딩 페이지 변경 이후)
+    "PRIVATE-AI": "private_ai",  # 구 코드. 2026-11-26 이전 랜딩 페이지(/private-ai) 신청 건을 같은 기수로 본다
 }
 
 # 미매핑 과정 코드 (시트가 아직 없거나 준비 중)
