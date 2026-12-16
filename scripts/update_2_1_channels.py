@@ -7,7 +7,8 @@ import sync_ga_channels as s
 import gspread
 from google.cloud import bigquery
 from gspread.utils import rowcol_to_a1
-from src.config import COURSES
+from src import registry
+from src.config import COURSES, RECRUITING_COHORTS
 
 PATHS = {"ai_agent": ["/ai-agent"], "ai_data_intel": ["/ai-data"], "private_ai": ["/llm-engr"],
          "data_analysis": ["/edata"], "planning_dev": ["/egigae", "/vibecoding"], "ai_researcher": ["/airesearcher", "/research"]}
@@ -307,7 +308,12 @@ def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     gs = gspread.authorize(s.get_credentials(s.SHEETS_SCOPES))
     bq = bigquery.Client(project=s.BQ_PROJECT, credentials=s.get_credentials(s.BQ_SCOPES))
-    targets = [(args[0], int(args[1]))] if len(args) >= 2 else [(c, n) for c in COURSES for n in COURSES[c]["cohorts"]]
+    # 운영 설정을 먼저 반영합니다. 설정을 못 읽으면 전체 기수를 돌리지 않고 멈춥니다.
+    registry.apply_registry(COURSES, RECRUITING_COHORTS, registry.read_entries_or_raise(bq))
+    # 기수를 직접 지정한 실행은 그 기수를 그대로 처리합니다. 전체 실행은 활성이고 '2.1 업데이트'가 켜진 기수만 대상입니다.
+    targets = [(args[0], int(args[1]))] if len(args) >= 2 else [
+        (c, n) for c in COURSES for n in COURSES[c]["cohorts"]
+        if registry.is_active(c, n) and registry.step_enabled(c, n, "ad_update")]
     yesterday = dt.date.today() - dt.timedelta(days=1)
     for cid, sem in targets:
         try:
@@ -323,4 +329,6 @@ def main():
             print(f"{cid} {sem}기 건너뜀: {type(e).__name__} {str(e)[:120]}", flush=True)
 
 
-main()
+if __name__ == "__main__":
+    # 모듈을 import만 해도 전체 기수가 실행되지 않도록 진입점에서만 실행합니다
+    main()

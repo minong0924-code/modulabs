@@ -40,7 +40,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 # 같은 폴더의 DB 추출 모듈(sync_applicants_from_db)을 import하기 위해 scripts 폴더도 경로에 추가
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
-from src.config import COHORT_SETTINGS, COURSE_MAPPING, COURSES  # noqa: E402
+from src import registry  # noqa: E402
+from src.config import COHORT_SETTINGS, COURSE_MAPPING, COURSES, RECRUITING_COHORTS  # noqa: E402
 from sync_applicants_from_db import EXTRACT_SQL, ENV_PATH, load_env  # noqa: E402
 
 # PG 기준 명단 조회: DB 추출 조건과 같되, 생년월일이 없는 신청자도 포함 (연령대만 비움)
@@ -1462,6 +1463,8 @@ def collect_review_links(gs_client, pg_index, birth_map=None):
     mismatches = []
     for course_id, course in COURSES.items():
         for semester, cohort in sorted(course.get("cohorts", {}).items()):
+            if not registry.is_active(course_id, semester):
+                continue  # 비활성 기수 시트는 읽지 않습니다
             try:
                 items = read_review_items(gs_client, cohort)
             except Exception:
@@ -1602,6 +1605,8 @@ def fill_transfer_channels(bq_client, gs_client, apply, birth_map=None):
             continue
         for semester, cohort in sorted(course.get("cohorts", {}).items()):
             label = f"{course_id} {semester}기"
+            if not registry.step_enabled(course_id, semester, "sheet_sync"):
+                continue  # 활성 아니거나 시트 기록이 꺼진 기수는 읽지도 쓰지도 않습니다
             try:
                 values = read_sheet_values_with_retry(gs_client, cohort)
                 header_row = find_header_row(values, cohort["header_row"])
@@ -1702,6 +1707,8 @@ def main():
 
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=get_credentials(BQ_SCOPES))
     gs_client = gspread.authorize(get_credentials(SHEETS_SCOPES))
+    # 운영 설정(활성·작업 체크)을 먼저 반영해 활성 기수만 처리합니다. 설정을 못 읽으면 전체 기수를 돌리지 않고 멈춥니다.
+    registry.apply_registry(COURSES, RECRUITING_COHORTS, registry.read_entries_or_raise(bq_client))
     ensure_log_table(bq_client)
 
     if args.fill_transfer_channels:
@@ -1761,8 +1768,11 @@ def main():
         if cohort is None:
             logger.warning("config에 없는 기수: %s %s기 (%d건)", course_id, semester, len(people))
             continue
-
         label = f"{course_id} {semester}기"
+        if not registry.step_enabled(course_id, semester, "sheet_sync"):
+            logger.info("[%s] 비활성 또는 시트 기록 꺼짐: 건너뜀", label)
+            continue
+
         # 테스트 번호 신청은 기록하지 않되, 시트 행을 '이관'으로 잘못 표시하지 않도록 DB 키에는 남김
         test_keys = {(p["name"].strip(), p["date"]) for p in people if p["is_test_phone"]}
         people = [p for p in people if not p["is_test_phone"]]
@@ -1840,6 +1850,9 @@ def main():
     for course_id, course in COURSES.items():
         for semester, cohort in sorted(course.get("cohorts", {}).items()):
             label = f"{course_id} {semester}기"
+            if not registry.is_active(course_id, semester):
+                continue  # 활성 기수만 이관 인원을 확인합니다
+            sheet_write_on = registry.step_enabled(course_id, semester, "sheet_sync")
             try:
                 values = read_sheet_values_with_retry(gs_client, cohort)
             except Exception:
@@ -1870,7 +1883,7 @@ def main():
             updates, notes, marked, format_src, appended_rows = build_review_transfer_updates(
                 values, cohort["header_row"], review_transfers, only_names, transfer_targets, label=label)
             human_check.extend(notes)
-            if args.apply and updates:
+            if args.apply and updates and sheet_write_on:
                 try:
                     worksheet = open_worksheet_with_retry(gs_client, cohort)
                     worksheet.batch_update(updates, value_input_option="RAW")
@@ -1885,7 +1898,7 @@ def main():
                         logger.exception("[%s] 이관 추가 행 서식 복사 실패", label)
                         human_check.append(f"[서식 복사 실패] {label}: 이관 추가 행의 서식·드롭다운 수동 확인 필요 (값은 기록됨)")
             for item in marked:
-                state = "기록" if args.apply else "기록 예정(드라이런)"
+                state = "기록" if (args.apply and sheet_write_on) else "기록 예정(드라이런)"
                 if item["appended"]:
                     human_check.append(
                         f"[이관 행 추가] {label} {item['row']}행 {item['apply_date']} {item['name']}: "

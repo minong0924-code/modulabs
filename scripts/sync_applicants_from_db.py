@@ -22,6 +22,10 @@ from google.cloud import bigquery
 from google.oauth2.service_account import Credentials
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src import registry  # noqa: E402
+from src.config import COURSE_MAPPING  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("sync_applicants_from_db")
@@ -130,6 +134,42 @@ def fetch_from_db(env):
     return list(rows.values())
 
 
+def db_extract_targets(entries):
+    """DB 추출 대상인 (과정ID, 기수) 집합을 만듭니다. 활성이고 'DB 추출'이 켜진 기수만 포함합니다.
+
+    Args:
+        entries: registry.read_entries_or_raise 결과
+
+    Returns:
+        (과정ID, 기수) 집합
+    """
+    return {(e["course_id"], e["cohort"]) for e in entries if e["active"] and e["db_extract"]}
+
+
+def filter_db_rows(db_rows, targets):
+    """추출한 신청 중 대상 기수의 신청만 남깁니다. 비활성 기수 신청은 BigQuery에 넣지 않습니다.
+
+    비활성 기수 신청은 나중에 기수를 활성화하면 다음 추출 때 같은 조건으로 다시 들어옵니다 (apply_id 기준 중복 제거).
+
+    Args:
+        db_rows: fetch_from_db 결과 (과정 코드·기수 포함)
+        targets: db_extract_targets 결과
+
+    Returns:
+        (남길 행 목록, 제외한 건수) 튜플
+    """
+    kept = []
+    for row in db_rows:
+        course_id = COURSE_MAPPING.get(row["course"])
+        try:
+            key = (course_id, int(row["semester"]))
+        except (TypeError, ValueError):
+            continue  # 기수가 없는 신청은 설정 대상이 될 수 없으므로 제외
+        if key in targets:
+            kept.append(row)
+    return kept, len(db_rows) - len(kept)
+
+
 def fetch_existing_apply_ids(bq_client):
     """BigQuery에 이미 있는 apply_id 집합을 반환합니다.
 
@@ -153,7 +193,10 @@ def main():
     credentials = Credentials.from_service_account_info(load_gcp_info(), scopes=BQ_SCOPES)
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=credentials)
 
-    db_rows = fetch_from_db(env)
+    # 운영 설정을 먼저 읽어 활성 기수의 신청만 추가합니다. 설정을 못 읽으면 전체를 추가하지 않고 멈춥니다.
+    targets = db_extract_targets(registry.read_entries_or_raise(bq_client))
+    db_rows, skipped = filter_db_rows(fetch_from_db(env), targets)
+    logger.info("DB 추출 대상 기수 %d개, 비활성 기수 신청 %d건 제외", len(targets), skipped)
     existing = fetch_existing_apply_ids(bq_client)
     new_rows = [r for r in db_rows if r["apply_id"] not in existing]
     logger.info("BigQuery 기존 %d건, 새로 추가할 신청 %d건", len(existing), len(new_rows))
