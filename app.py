@@ -1179,13 +1179,13 @@ def register_cohort_dialog():
 
 
 def render_registry_settings():
-    """운영 설정 표: 과정명 옆에 작업 체크를 두고, 저장·등록·삭제를 한 화면에서 처리합니다."""
+    """운영 설정 표: 행마다 체크박스를 두고, 활성을 끄면 같은 행의 작업 체크가 잠깁니다."""
     st.subheader("운영 설정")
     if st.session_state.get("registry_flash"):
         st.success(st.session_state.pop("registry_flash"))
     head_left, head_right = st.columns([4, 1])
-    head_left.caption("체크를 바꾼 뒤 '변경 저장'을 누르면 배치 작업과 대시보드에 반영됩니다. "
-                      "활성을 끄면 아래 항목도 함께 꺼집니다.")
+    head_left.caption("활성을 끄면 같은 행의 작업 체크가 잠기고 꺼진 상태로 저장됩니다. "
+                      "체크를 바꾼 뒤 '변경 저장'을 누르면 배치 작업과 대시보드에 반영됩니다.")
     if head_right.button("＋ 신규 과정·기수 등록", type="primary", use_container_width=True):
         register_cohort_dialog()
 
@@ -1197,30 +1197,40 @@ def render_registry_settings():
         st.info("등록된 기수가 없습니다. '신규 과정·기수 등록'으로 추가해주세요.")
         return
 
+    widths = [2.4, 0.8, 0.8, 1.0, 1.3, 1.2, 0.9, 2.0]
+    labels = ["과정명", "기수", "활성", "DB 추출", "2.2·2.3 시트 기록", "2.1 업데이트", "모집 중", "시트 ID"]
+    header = st.columns(widths)
+    for col, label in zip(header, labels):
+        col.markdown(f"**{label}**")
+
     rows = sorted(entries, key=lambda e: (e["course_name"], -e["cohort"]))
-    frame = pd.DataFrame(rows)
-    column_config = {
-        "course_name": st.column_config.TextColumn("과정명", disabled=True),
-        "cohort": st.column_config.NumberColumn("기수", disabled=True, format="%d기"),
-        "sheet_id": st.column_config.TextColumn("시트 ID", disabled=True, width="medium"),
-        "updated_at": st.column_config.TextColumn("저장 시각", disabled=True),
-    }
-    for name, label in REGISTRY_STEP_COLUMNS.items():
-        column_config[name] = st.column_config.CheckboxColumn(label, help=REGISTRY_STEP_HELP[name])
-    order = ["course_name", "cohort", "active", "db_extract", "sheet_sync", "ad_update", "recruiting",
-             "sheet_id", "updated_at"]
-    edited = st.data_editor(
-        frame, hide_index=True, column_order=order, column_config=column_config,
-        disabled=[c for c in frame.columns if c not in REGISTRY_STEP_COLUMNS], key="registry_table",
-        use_container_width=True,
-    )
+    for e in rows:
+        cid, sem = e["course_id"], e["cohort"]
+        prefix = f"reg_{cid}_{sem}"
+        cells = st.columns(widths)
+        cells[0].markdown(e["course_name"])
+        cells[1].markdown(f"{sem}기")
+        # 처음 보일 때만 저장값으로 채우고, 이후에는 화면에서 바꾼 값을 유지합니다
+        for name in REGISTRY_STEP_COLUMNS:
+            if f"{prefix}_{name}" not in st.session_state:
+                st.session_state[f"{prefix}_{name}"] = bool(e[name])
+        active = cells[2].checkbox("활성", key=f"{prefix}_active", label_visibility="collapsed",
+                                   help=REGISTRY_STEP_HELP["active"])
+        step_cells = dict(zip(("db_extract", "sheet_sync", "ad_update", "recruiting"), cells[3:7]))
+        for name, cell in step_cells.items():
+            if not active:
+                st.session_state[f"{prefix}_{name}"] = False  # 비활성이면 값도 끈 상태로 둡니다
+            cell.checkbox(REGISTRY_STEP_COLUMNS[name], key=f"{prefix}_{name}", disabled=not active,
+                          label_visibility="collapsed", help=REGISTRY_STEP_HELP[name])
+        cells[7].caption(e["sheet_id"] or "(없음)")
 
     if st.button("변경 저장", type="primary", key="registry_save"):
         updated = []
-        for idx, base in enumerate(rows):
+        for base in rows:
+            prefix = f"reg_{base['course_id']}_{base['cohort']}"
             item = dict(base)
             for name in REGISTRY_STEP_COLUMNS:
-                item[name] = bool(edited.iloc[idx][name])
+                item[name] = bool(st.session_state.get(f"{prefix}_{name}", base[name]))
             updated.append(item)
         clean, notes, errors = registry.normalize_entries(updated)
         if errors:
