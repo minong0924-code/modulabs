@@ -17,7 +17,6 @@ import sys
 import tomllib
 from pathlib import Path
 
-import gspread
 import psycopg
 from google.cloud import bigquery
 from google.oauth2.service_account import Credentials
@@ -33,7 +32,6 @@ logger = logging.getLogger("sync_applicants_from_db")
 
 BQ_PROJECT = "modulabs-ga-workspace"
 BQ_SCOPES = ["https://www.googleapis.com/auth/bigquery"]
-SHEETS_SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 # PG 과정 코드 전체 목록 (운영 설정에서 DB 추출을 끈 과정은 제외). LLM-ENGR은 현행 코드, PRIVATE-AI는 구 코드
 DEFAULT_COURSE_CODES = ["ENGR", "RESEARCH", "EDATA", "ELLM", "EGIGAE", "AI-DATA", "AI-AGENT", "LLM-ENGR", "PRIVATE-AI"]
 ENV_PATH = PROJECT_ROOT / ".env"
@@ -98,21 +96,20 @@ def load_gcp_info():
     return dict(secrets["gcp_service_account"])
 
 
-def course_codes_to_extract(gs_client):
-    """운영 설정을 반영한 PG 과정 코드 목록을 돌려줍니다. 설정 시트가 없으면 전체 코드를 씁니다.
+def course_codes_to_extract(bq_client):
+    """운영 설정을 반영한 PG 과정 코드 목록을 돌려줍니다. 설정 테이블이 없으면 전체 코드를 씁니다.
 
     Args:
-        gs_client: gspread 클라이언트 (설정 시트 읽기용)
+        bq_client: bigquery.Client 객체 (운영 설정 테이블 읽기용)
 
     Returns:
         PG 과정 코드 목록
     """
-    if registry.REGISTRY_SHEET_ID:
-        entries = registry.read_entries(gs_client, registry.REGISTRY_SHEET_ID)
-        if entries is not None:
-            registry.apply_registry(COURSES, RECRUITING_COHORTS, entries)
-        else:
-            logger.warning("운영 설정 시트를 읽지 못해 전체 과정 코드로 추출합니다")
+    entries = registry.read_entries(bq_client)
+    if entries is not None:
+        registry.apply_registry(COURSES, RECRUITING_COHORTS, entries)
+    else:
+        logger.warning("운영 설정 테이블을 읽지 못해 전체 과정 코드로 추출합니다")
     return [code for code in DEFAULT_COURSE_CODES
             if COURSE_MAPPING.get(code) is None or registry.course_step_enabled(COURSE_MAPPING[code], "db_extract")]
 
@@ -182,8 +179,7 @@ def main():
     credentials = Credentials.from_service_account_info(load_gcp_info(), scopes=BQ_SCOPES)
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=credentials)
 
-    gs_client = gspread.authorize(Credentials.from_service_account_info(load_gcp_info(), scopes=SHEETS_SCOPES))
-    course_codes = course_codes_to_extract(gs_client)
+    course_codes = course_codes_to_extract(bq_client)
     logger.info("추출 과정 코드: %s", ", ".join(course_codes))
     db_rows = fetch_from_db(env, course_codes)
     existing = fetch_existing_apply_ids(bq_client)

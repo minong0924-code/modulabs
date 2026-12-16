@@ -77,13 +77,13 @@ class ApplyRegistryTest(unittest.TestCase):
         r.apply_registry(self.courses, self.recruiting, [self.entry()])
         self.assertTrue(r.is_active("ai_data_intel", 3))
 
-    def test_seed_entries_roundtrip(self):
-        """정적 설정을 항목으로 바꾼 뒤 다시 값으로 바꿔도 같은 기수 목록이 된다"""
-        seeds = r.seed_entries(self.courses, self.recruiting)
-        values = r.entries_to_values(seeds)
-        back = r.values_to_entries(values)
-        self.assertEqual({(e["course_id"], e["cohort"]) for e in back}, {("ai_agent", 4)})
-        self.assertTrue(back[0]["recruiting"])
+    def test_seed_entries_from_static_config(self):
+        """정적 설정을 항목으로 바꿀 때 모집 중 기수만 활성·모집 중으로 표시된다"""
+        seeds = r.seed_entries(self.courses, [("ai_agent", 4)])
+        self.assertEqual(len(seeds), 1)
+        self.assertTrue(seeds[0]["active"])
+        self.assertTrue(seeds[0]["recruiting"])
+        self.assertTrue(seeds[0]["db_extract"])
 
 
 class CourseStepTest(unittest.TestCase):

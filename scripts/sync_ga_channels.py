@@ -966,19 +966,17 @@ def needs_birth_check(course_id, semester, name, birth):
     return not birth and (course_id, semester, name) not in BIRTH_CONFIRMED_MISSING
 
 
-def apply_registry_from_sheet(gs_client):
-    """운영 설정 시트가 있으면 기수 활성·작업 설정을 읽어 COURSES에 반영합니다.
+def apply_registry_from_bq(bq_client):
+    """운영 설정 테이블을 읽어 기수 활성·작업 설정을 COURSES에 반영합니다.
 
-    설정 시트가 없거나 읽지 못하면 정적 설정(config)을 그대로 쓰고, 모든 기수를 실행합니다.
+    테이블이 없거나 읽지 못하면 정적 설정(config)을 그대로 쓰고, 모든 기수를 실행합니다.
 
     Args:
-        gs_client: gspread 클라이언트
+        bq_client: bigquery.Client 객체
     """
-    if not registry.REGISTRY_SHEET_ID:
-        return
-    entries = registry.read_entries(gs_client, registry.REGISTRY_SHEET_ID)
+    entries = registry.read_entries(bq_client)
     if entries is None:
-        logger.warning("운영 설정 시트를 읽지 못해 정적 설정으로 실행합니다")
+        logger.warning("운영 설정 테이블을 읽지 못해 정적 설정으로 실행합니다")
         return
     registry.apply_registry(COURSES, RECRUITING_COHORTS, entries)
     logger.info("운영 설정 반영: 기수 %d건", len(entries))
@@ -1008,7 +1006,7 @@ def main():
 
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=get_credentials(BQ_SCOPES))
     gs_client = gspread.authorize(get_credentials(SHEETS_SCOPES))
-    apply_registry_from_sheet(gs_client)
+    apply_registry_from_bq(bq_client)
     ensure_log_table(bq_client)
 
     days = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]

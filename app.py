@@ -45,7 +45,8 @@ from src.config import (
 )
 from src.data_loader import load_applicants, load_apply_raw
 from src import registry
-from src.sheets_client import get_ad_sheet_date_range, get_sheet_data, get_sheets_client
+from src.inflow_loader import get_bigquery_client
+from src.sheets_client import get_ad_sheet_date_range, get_sheet_data
 from src.inflow_loader import (
     comparison_periods,
     daily_totals,
@@ -306,10 +307,8 @@ st.sidebar.markdown("---")
 @st.cache_data(ttl=60, show_spinner=False)
 def load_registry_entries():
     """운영 설정 시트의 기수 항목을 읽습니다 (1분 캐시). 설정 시트가 없거나 읽지 못하면 None."""
-    if not registry.REGISTRY_SHEET_ID:
-        return None
-    client = get_sheets_client(readonly=True)
-    return registry.read_entries(client, registry.REGISTRY_SHEET_ID) if client else None
+    client = get_bigquery_client()
+    return registry.read_entries(client) if client else None
 
 
 # 운영 설정 시트가 있으면 기수 등록·활성 설정을 config에 반영합니다 (없으면 정적 설정 그대로)
@@ -1093,13 +1092,10 @@ def render_registry_settings():
     """기수 등록과 기수별 작업 체크(활성·DB 추출·시트 기록·2.1 업데이트)를 운영 설정 시트에 저장합니다."""
     st.subheader("운영 설정: 기수 등록과 작업 관리")
     st.caption("활성을 끈 기수는 시트 읽기·DB 추출·2.1 업데이트에서 빠져 동기화가 빨라집니다. "
-               "행을 추가하면 신규 기수를 등록합니다 (활성이면 시트 URL 필요).")
-    if not registry.REGISTRY_SHEET_ID:
-        st.warning("설정 저장용 시트가 아직 연결되지 않았습니다. src/registry.py의 REGISTRY_SHEET_ID를 입력해주세요.")
-        return
+               "행을 추가하면 신규 기수를 등록합니다 (활성이면 시트 URL 또는 ID 필요).")
     entries = load_registry_entries()
     if entries is None:
-        st.error("운영 설정 시트를 읽지 못했습니다. 시트 공유 권한(서비스 계정 편집자)을 확인해주세요.")
+        st.error("운영 설정 테이블을 읽지 못했습니다. 테이블이 없거나 BigQuery 권한을 확인해주세요.")
         return
 
     frame = pd.DataFrame(entries, columns=registry.COLUMNS)
@@ -1119,16 +1115,17 @@ def render_registry_settings():
         if problems:
             st.error("저장하지 않았습니다.\n\n" + "\n".join(f"- {p}" for p in problems))
             return
-        client = get_sheets_client(readonly=False)
+        client = get_bigquery_client()
         if client is None:
+            st.error("BigQuery 연결 정보가 없어 저장할 수 없습니다.")
             return
         try:
-            registry.write_entries(client, registry.REGISTRY_SHEET_ID, clean)
+            registry.write_entries(client, clean)
         except Exception as error:  # 쓰기 실패는 화면에 알리고 캐시를 건드리지 않습니다
-            st.error(f"저장에 실패했습니다: {error}. 시트를 서비스 계정에 편집자로 공유했는지 확인해주세요.")
+            st.error(f"저장에 실패했습니다: {error}")
             return
         load_registry_entries.clear()
-        st.success(f"{len(clean)}개 기수를 저장했습니다. 1분 안에 모든 화면에 반영됩니다.")
+        st.success(f"{len(clean)}개 기수를 저장했습니다. 1분 안에 모든 화면과 배치 작업에 반영됩니다.")
 
 
 with tab_settings:

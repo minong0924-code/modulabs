@@ -7,11 +7,12 @@ import datetime as dt
 import logging
 import re
 
+from google.cloud import bigquery
+
 logger = logging.getLogger(__name__)
 
-# 설정 저장용 구글 시트 ID. 시트를 만든 뒤 여기에 입력하세요 (비워 두면 정적 설정만 사용).
-REGISTRY_SHEET_ID = ""
-REGISTRY_TAB = "기수"
+# 운영 설정 저장 테이블 (대시보드에서 저장하고, 배치 스크립트도 같은 테이블을 읽습니다)
+REGISTRY_TABLE_ID = "modulabs-ga-workspace.Modulabs_internal_DB.ops_cohort_registry"
 
 # 기수별 작업 단계. db_extract: PG→BigQuery 추출, sheet_sync: 2.2·2.3 시트 기록, ad_update: 2.1 유입현황 업데이트
 STEPS = ("db_extract", "sheet_sync", "ad_update")
@@ -101,30 +102,6 @@ def values_to_entries(values):
             "updated_at": str(item.get("updated_at", "")).strip(),
         })
     return entries
-
-
-def entries_to_values(entries):
-    """기수 항목 목록을 시트에 쓸 2차원 값 목록(헤더 포함)으로 바꿉니다.
-
-    Args:
-        entries: 기수 항목 dict 목록
-
-    Returns:
-        [[열 값, ...], ...] 목록
-    """
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
-    values = [COLUMNS]
-    for e in entries:
-        row = []
-        for col in COLUMNS:
-            if col == "updated_at":
-                row.append(now)
-            elif col in STEPS or col in ("active", "recruiting"):
-                row.append("TRUE" if to_bool(e.get(col), False) else "FALSE")
-            else:
-                row.append(str(e.get(col, "")))
-        values.append(row)
-    return values
 
 
 def seed_entries(courses, recruiting):
@@ -229,33 +206,64 @@ def course_step_enabled(course_id, step):
     return any(step_enabled(cid, sem, step) for cid, sem in keys)
 
 
-def read_entries(gc, sheet_id):
-    """설정 시트를 읽어 항목 목록을 돌려줍니다.
+SCHEMA = [
+    bigquery.SchemaField("course_id", "STRING"),
+    bigquery.SchemaField("course_name", "STRING"),
+    bigquery.SchemaField("course_type", "STRING"),
+    bigquery.SchemaField("cohort", "INTEGER"),
+    bigquery.SchemaField("sheet_id", "STRING"),
+    bigquery.SchemaField("sheet_name", "STRING"),
+    bigquery.SchemaField("header_row", "INTEGER"),
+    bigquery.SchemaField("active", "BOOLEAN"),
+    bigquery.SchemaField("db_extract", "BOOLEAN"),
+    bigquery.SchemaField("sheet_sync", "BOOLEAN"),
+    bigquery.SchemaField("ad_update", "BOOLEAN"),
+    bigquery.SchemaField("recruiting", "BOOLEAN"),
+    bigquery.SchemaField("updated_at", "STRING"),
+]
+
+
+def read_entries(bq_client, table_id=None):
+    """운영 설정 테이블을 읽어 항목 목록을 돌려줍니다.
 
     Args:
-        gc: gspread 클라이언트 (읽기 가능)
-        sheet_id: 설정 시트 ID
+        bq_client: bigquery.Client 객체
+        table_id: 테이블 ID (기본값: REGISTRY_TABLE_ID)
 
     Returns:
-        항목 목록 (실패하면 None)
+        항목 목록 (테이블이 없거나 읽지 못하면 None)
     """
+    table_id = table_id or REGISTRY_TABLE_ID
     try:
-        values = gc.open_by_key(sheet_id).worksheet(REGISTRY_TAB).get_all_values()
-    except Exception as error:  # 설정 시트 실패 시 정적 설정으로 계속 동작합니다
-        logger.error("운영 설정 시트 읽기 실패: %s", error)
+        rows = list(bq_client.query(f"SELECT * FROM `{table_id}`").result())
+    except Exception as error:  # 테이블이 없거나 읽지 못하면 정적 설정으로 계속 동작합니다
+        logger.error("운영 설정 테이블 읽기 실패: %s", error)
         return None
+    values = [COLUMNS]
+    for row in rows:
+        values.append(["" if row.get(col) is None else str(row.get(col)) for col in COLUMNS])
     return values_to_entries(values)
 
 
-def write_entries(gc, sheet_id, entries):
-    """항목 목록을 설정 시트에 덮어씁니다.
+def write_entries(bq_client, entries, table_id=None):
+    """항목 목록으로 운영 설정 테이블을 통째로 바꿉니다 (WRITE_TRUNCATE).
 
     Args:
-        gc: gspread 클라이언트 (쓰기 권한 필요)
-        sheet_id: 설정 시트 ID
+        bq_client: bigquery.Client 객체 (쓰기 권한 필요)
         entries: 기수 항목 목록
+        table_id: 테이블 ID (기본값: REGISTRY_TABLE_ID)
     """
-    ws = gc.open_by_key(sheet_id).worksheet(REGISTRY_TAB)
-    values = entries_to_values(entries)
-    ws.clear()
-    ws.update(values, "A1", value_input_option="USER_ENTERED")
+    table_id = table_id or REGISTRY_TABLE_ID
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+    records = [{
+        "course_id": e["course_id"], "course_name": e["course_name"], "course_type": e["course_type"],
+        "cohort": int(e["cohort"]), "sheet_id": e["sheet_id"], "sheet_name": e["sheet_name"],
+        "header_row": int(e["header_row"] or DEFAULT_HEADER_ROW),
+        "active": bool(e["active"]), "db_extract": bool(e["db_extract"]), "sheet_sync": bool(e["sheet_sync"]),
+        "ad_update": bool(e["ad_update"]), "recruiting": bool(e["recruiting"]), "updated_at": now,
+    } for e in entries]
+    job = bq_client.load_table_from_json(
+        records, table_id,
+        job_config=bigquery.LoadJobConfig(schema=SCHEMA, write_disposition="WRITE_TRUNCATE"),
+    )
+    job.result()

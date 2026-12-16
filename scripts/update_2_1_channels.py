@@ -273,8 +273,8 @@ def main():
     backfill = "--backfill" in sys.argv
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     gs = gspread.authorize(s.get_credentials(s.SHEETS_SCOPES))
-    s.apply_registry_from_sheet(gs)
     bq = bigquery.Client(project=s.BQ_PROJECT, credentials=s.get_credentials(s.BQ_SCOPES))
+    s.apply_registry_from_bq(bq)
     # 인자를 주면 그 기수만, 없으면 운영 설정에서 2.1 업데이트가 켜진 기수만 처리합니다
     targets = [(args[0], int(args[1]))] if len(args) >= 2 else [
         (c, n) for c in COURSES for n in COURSES[c]["cohorts"] if registry.step_enabled(c, n, "ad_update")]

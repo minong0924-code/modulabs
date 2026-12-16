@@ -6,12 +6,8 @@ import streamlit as st
 import os
 import json
 
-def get_sheets_client(readonly=True):
-    """Google Sheets 클라이언트 생성 (Secrets 또는 환경변수 사용)
-
-    Args:
-        readonly: True면 읽기 전용 스코프, False면 쓰기 가능한 스코프 (운영 설정 저장용)
-    """
+def get_sheets_client():
+    """Google Sheets 클라이언트 생성 (Secrets 또는 환경변수 사용)"""
     try:
         # 먼저 Streamlit Secrets 시도
         if "gcp_service_account" in st.secrets:
@@ -24,8 +20,7 @@ def get_sheets_client(readonly=True):
             return None
         credentials = Credentials.from_service_account_info(
             service_account_info,
-            scopes=['https://www.googleapis.com/auth/spreadsheets.readonly' if readonly
-                    else 'https://www.googleapis.com/auth/spreadsheets']
+            scopes=['https://www.googleapis.com/auth/spreadsheets.readonly']
         )
         client = gspread.authorize(credentials)
         return client
