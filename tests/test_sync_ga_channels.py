@@ -137,6 +137,35 @@ class ChatGptChannelTest(unittest.TestCase):
         self.assertEqual(s.campaign_for("ChatGPT DA", match), "aiintelligence3rd_agentdata_image_261102")
 
 
+class SearchAdMaterialTest(unittest.TestCase):
+    """LLM 유입의 AI 서비스명, 네이버 SA·구글 SA 검색 키워드를 유입 소재에 기록하는지 확인"""
+
+    def test_llm_records_chatgpt_source_name(self):
+        """chatgpt.com 경유 유입은 유입 소재에 'ChatGPT'를 기록한다"""
+        match = {"session_source": "chatgpt.com", "session_medium": "referral", "session_term": "(not set)"}
+        self.assertEqual(s.material_for("LLM(GPT, 퍼플렉시티 등)", match), "ChatGPT")
+
+    def test_llm_records_gemini_and_unknown_source(self):
+        """gemini.google.com은 'Gemini'로, 목록에 없는 AI 서비스는 출처 값 그대로 기록한다"""
+        gemini = {"session_source": "gemini.google.com", "session_medium": "ai-assistant"}
+        perplexity = {"session_source": "Perplexity.ai", "session_medium": "referral"}
+        other = {"session_source": "Copilot.microsoft.com", "session_medium": "referral"}
+        self.assertEqual(s.material_for("LLM(GPT, 퍼플렉시티 등)", gemini), "Gemini")
+        self.assertEqual(s.material_for("LLM(GPT, 퍼플렉시티 등)", perplexity), "Perplexity")
+        self.assertEqual(s.material_for("LLM(GPT, 퍼플렉시티 등)", other), "copilot.microsoft.com")
+
+    def test_naver_sa_records_keyword_without_ad_id(self):
+        """네이버 SA 키워드는 뒤의 광고 ID(_nad-…)를 떼고 기록한다"""
+        match = {"session_term": "클로드코드_nad-a001-02-000012345"}
+        self.assertEqual(s.material_for("네이버 SA", match), "클로드코드")
+
+    def test_naver_sa_without_term_is_marked_unknown(self):
+        """네이버 SA 검색어가 없으면(not set) '확인불가'로 표시한다 (구글 SA와 동일)"""
+        match = {"session_term": "(not set)"}
+        self.assertEqual(s.material_for("네이버 SA", match), "확인불가")
+        self.assertEqual(s.material_for("네이버 SA", {"session_term": ""}), "확인불가")
+
+
 class BirthCheckTest(unittest.TestCase):
     """생년월일 없음 사람 확인 항목 판정 테스트"""
 

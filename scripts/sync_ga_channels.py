@@ -216,6 +216,15 @@ DATE_FORMATS = [
 # GA에서 값이 없을 때 쓰는 placeholder (시트에 기록하지 않음)
 GA_PLACEHOLDERS = {"(not set)", "(not provided)"}
 
+# LLM 채널 유입의 출처(GA session_source)를 시트에 보기 좋은 이름으로 바꿉니다. 목록에 없으면 출처 값을 그대로 씁니다.
+LLM_SOURCE_NAMES = {
+    "chatgpt.com": "ChatGPT",
+    "gemini.google.com": "Gemini",
+    "perplexity.ai": "Perplexity",
+    "www.perplexity.ai": "Perplexity",
+    "claude.ai": "Claude",
+}
+
 # GA가 유입 원본이 없을 때 캠페인에 붙이는 기본값 (캠페인 구분에 기록하지 않음)
 GA_DEFAULT_CAMPAIGNS = {"(direct)", "(referral)", "(organic)"}
 
@@ -376,6 +385,9 @@ def course_of_campaign(campaign):
 def material_for(channel, match):
     """유입 채널에 맞는 '유입 소재 및 키워드' 값을 정합니다.
 
+    LLM 채널은 어떤 AI 서비스(ChatGPT, Gemini 등)로 들어왔는지, 네이버 SA·구글 SA는 검색 키워드를 기록합니다.
+    검색어를 확인할 수 없으면 '확인불가'로 표시해 사람이 확인할 수 있게 합니다.
+
     Args:
         channel: 분류된 유입 채널 이름
         match: BigQuery 매칭 결과 한 건
@@ -394,8 +406,13 @@ def material_for(channel, match):
     if channel == "네이버 브검":
         return match["session_term"]
     if channel == "네이버 SA":
-        # 네이버 SA의 키워드 뒤에 붙는 광고 ID(_nad-…)는 제외
-        return match["session_term"].split("_nad-")[0]
+        # 네이버 SA의 키워드 뒤에 붙는 광고 ID(_nad-…)는 제외, 검색어가 없으면 구글 SA와 같이 '확인불가'
+        term = (match["session_term"] or "").split("_nad-")[0].strip()
+        return "확인불가" if not term or term in GA_PLACEHOLDERS else term
+    if channel == "LLM(GPT, 퍼플렉시티 등)":
+        # LLM 유입은 출처(chatgpt.com, gemini.google.com 등)로 어떤 AI 서비스에서 들어왔는지 기록
+        source = (match["session_source"] or "").strip().lower()
+        return LLM_SOURCE_NAMES.get(source, source)
     if channel in ("커뮤니티/버티컬", "카카오 플러스친구", "ChatGPT DA"):
         # 광고 콘텐츠(GA utm_content)를 가공하지 않고 그대로 기록
         return match["session_content"]
