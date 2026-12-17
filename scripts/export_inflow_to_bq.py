@@ -21,7 +21,8 @@ import gspread  # noqa: E402
 from google.cloud import bigquery  # noqa: E402
 
 import sync_ga_channels as s  # noqa: E402  (자격증명·BQ 프로젝트 설정 재사용)
-from src.config import COURSES  # noqa: E402
+from src import registry  # noqa: E402
+from src.config import COURSES, RECRUITING_COHORTS  # noqa: E402
 
 TABLE_ID = f"{s.BQ_PROJECT}.Modulabs_internal_DB.dash_daily_inflow"
 SHEET_NAME = "2.1 일자별 유입현황"
@@ -141,6 +142,8 @@ def collect_rows(gs, snapshot_at):
     rows = []
     for course_id, course in COURSES.items():
         for semester, cohort in course["cohorts"].items():
+            if not registry.step_enabled(course_id, semester, "ad_update"):
+                continue  # 비활성이거나 '2.1 업데이트'가 꺼진 기수는 읽지 않습니다 (기존 행은 적재 시 그대로 보존)
             grid = read_grid_with_retry(gs, cohort["sheet_id"], f"{course_id} {semester}기")
             time.sleep(READ_INTERVAL_SECONDS)  # 읽기 한도(분당) 소진을 피하려고 간격을 둡니다
             values = parse_sheet(grid)
@@ -159,27 +162,75 @@ def collect_rows(gs, snapshot_at):
     return rows
 
 
+def _iso(value):
+    """날짜·시각 값을 JSON 적재용 문자열로 바꿉니다. 그 밖의 값은 그대로 둡니다.
+
+    Args:
+        value: BigQuery에서 읽은 값
+
+    Returns:
+        isoformat 문자열 또는 원래 값
+    """
+    return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def rows_outside_targets(existing_rows, targets):
+    """이번에 읽지 않은 과정·기수(비활성)의 기존 행을 적재 형식으로 옮겨 돌려줍니다.
+
+    테이블은 WRITE_TRUNCATE로 통째로 다시 쓰므로, 이 행들을 함께 적어야 비활성 기수 데이터가 지워지지 않습니다.
+
+    Args:
+        existing_rows: 테이블 전체 행 (dict 목록)
+        targets: 이번에 시트를 읽은 (과정ID, 기수) 집합
+
+    Returns:
+        보존할 행 dict 목록 (SCHEMA 필드만 포함)
+    """
+    kept = []
+    for row in existing_rows:
+        if (row["course_id"], row["semester"]) in targets:
+            continue
+        kept.append({
+            "snapshot_at": _iso(row["snapshot_at"]),
+            "course_id": row["course_id"],
+            "course_name": row["course_name"],
+            "semester": row["semester"],
+            "date": _iso(row["date"]),
+            "block": row["block"],
+            "metric": row["metric"],
+            "value": row["value"],
+        })
+    return kept
+
+
 def main():
-    """CLI 진입점: 2.1 시트를 읽어 BigQuery 테이블을 갱신합니다."""
+    """CLI 진입점: 활성 기수의 2.1 시트를 읽어 BigQuery 테이블을 갱신합니다 (비활성 기수 행은 보존)."""
     dry_run = "--dry-run" in sys.argv
     snapshot_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    bq = bigquery.Client(project=s.BQ_PROJECT, credentials=s.get_credentials(s.BQ_SCOPES))
+    # 운영 설정을 먼저 반영합니다. 설정을 못 읽으면 전체 기수를 돌리지 않고 멈춥니다.
+    registry.apply_registry(COURSES, RECRUITING_COHORTS, registry.read_entries_or_raise(bq))
+    # 대상은 활성이고 '2.1 업데이트'가 켜진 기수입니다. 나머지 기수의 기존 행은 아래에서 그대로 보존합니다.
+    targets = {(cid, sem) for cid, course in COURSES.items() for sem in course["cohorts"]
+               if registry.step_enabled(cid, sem, "ad_update")}
     gs = gspread.authorize(s.get_credentials(s.SHEETS_SCOPES))
     rows = collect_rows(gs, snapshot_at)
-    print(f"총 {len(rows)}행 수집", flush=True)
+    print(f"총 {len(rows)}행 수집 (2.1 업데이트 대상 {len(targets)}개 기수)", flush=True)
     if dry_run or not rows:
         print("드라이런 또는 데이터 없음: BigQuery에 쓰지 않습니다.", flush=True)
         return
-    bq = bigquery.Client(project=s.BQ_PROJECT, credentials=s.get_credentials(s.BQ_SCOPES))
-    # 기존 테이블에 있던 과정·기수가 새 데이터에서 빠지면 덮어쓰지 않습니다 (일부 실패로 데이터가 사라지는 것 방지)
-    existing = {(r["course_id"], r["semester"]) for r in bq.query(
-        f"SELECT DISTINCT course_id, semester FROM `{TABLE_ID}`").result()}
+    existing_rows = [dict(r.items()) for r in bq.query(f"SELECT * FROM `{TABLE_ID}`").result()]
+    # 활성 기수인데 새 데이터에서 빠지면 덮어쓰지 않습니다 (일부 실패로 데이터가 사라지는 것 방지)
+    existing = {(r["course_id"], r["semester"]) for r in existing_rows}
     fresh = {(r["course_id"], r["semester"]) for r in rows}
-    missing = sorted(existing - fresh)
+    missing = sorted((existing & targets) - fresh)
     if missing and "--force" not in sys.argv:
-        raise RuntimeError(f"새 데이터에 없는 기존 과정·기수가 있어 적재를 중단합니다: {missing} (의도한 제외라면 --force)")
+        raise RuntimeError(f"새 데이터에 없는 활성 과정·기수가 있어 적재를 중단합니다: {missing} (의도한 제외라면 --force)")
+    kept = rows_outside_targets(existing_rows, targets)
+    print(f"비활성 기수 기존 행 {len(kept)}행 보존", flush=True)
     job_config = bigquery.LoadJobConfig(schema=SCHEMA, write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE)
-    bq.load_table_from_json(rows, TABLE_ID, job_config=job_config).result()
-    print(f"적재 완료: {TABLE_ID} ({len(rows)}행)", flush=True)
+    bq.load_table_from_json(rows + kept, TABLE_ID, job_config=job_config).result()
+    print(f"적재 완료: {TABLE_ID} ({len(rows)}행 갱신 + {len(kept)}행 보존)", flush=True)
 
 
 if __name__ == "__main__":

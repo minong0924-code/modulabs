@@ -66,6 +66,10 @@ ORDER BY p.submitted_at ASC
 """
 
 
+# 전체 과정 코드를 넣은 추출 SQL (시트 기록의 PG 명단용). EXTRACT_SQL의 __COURSE_CODES__를 채웁니다
+EXTRACT_SQL_ALL = EXTRACT_SQL.replace("__COURSE_CODES__", ", ".join(f"'{code}'" for code in DEFAULT_COURSE_CODES))
+
+
 def load_env(path):
     """.env 파일을 읽어 dict로 반환합니다.
 
@@ -96,22 +100,17 @@ def load_gcp_info():
     return dict(secrets["gcp_service_account"])
 
 
-def course_codes_to_extract(bq_client):
-    """운영 설정을 반영한 PG 과정 코드 목록을 돌려줍니다. 설정 테이블이 없으면 전체 코드를 씁니다.
+def course_codes_to_extract(targets):
+    """대상 기수가 있는 과정의 PG 과정 코드 목록을 돌려줍니다. 기수별 거르기는 filter_db_rows가 합니다.
 
     Args:
-        bq_client: bigquery.Client 객체 (운영 설정 테이블 읽기용)
+        targets: db_extract_targets 결과 (과정ID, 기수) 집합
 
     Returns:
         PG 과정 코드 목록
     """
-    entries = registry.read_entries(bq_client)
-    if entries is not None:
-        registry.apply_registry(COURSES, RECRUITING_COHORTS, entries)
-    else:
-        logger.warning("운영 설정 테이블을 읽지 못해 전체 과정 코드로 추출합니다")
-    return [code for code in DEFAULT_COURSE_CODES
-            if COURSE_MAPPING.get(code) is None or registry.course_step_enabled(COURSE_MAPPING[code], "db_extract")]
+    target_courses = {course_id for course_id, _ in targets}
+    return [code for code in DEFAULT_COURSE_CODES if COURSE_MAPPING.get(code) in target_courses]
 
 
 def fetch_from_db(env, course_codes):
@@ -156,6 +155,42 @@ def fetch_from_db(env, course_codes):
     return list(rows.values())
 
 
+def db_extract_targets(entries):
+    """DB 추출 대상인 (과정ID, 기수) 집합을 만듭니다. 활성이고 'DB 추출'이 켜진 기수만 포함합니다.
+
+    Args:
+        entries: registry.read_entries_or_raise 결과
+
+    Returns:
+        (과정ID, 기수) 집합
+    """
+    return {(e["course_id"], e["cohort"]) for e in entries if e["active"] and e["db_extract"]}
+
+
+def filter_db_rows(db_rows, targets):
+    """추출한 신청 중 대상 기수의 신청만 남깁니다. 비활성 기수 신청은 BigQuery에 넣지 않습니다.
+
+    비활성 기수 신청은 나중에 기수를 활성화하면 다음 추출 때 같은 조건으로 다시 들어옵니다 (apply_id 기준 중복 제거).
+
+    Args:
+        db_rows: fetch_from_db 결과 (과정 코드·기수 포함)
+        targets: db_extract_targets 결과
+
+    Returns:
+        (남길 행 목록, 제외한 건수) 튜플
+    """
+    kept = []
+    for row in db_rows:
+        course_id = COURSE_MAPPING.get(row["course"])
+        try:
+            key = (course_id, int(row["semester"]))
+        except (TypeError, ValueError):
+            continue  # 기수가 없는 신청은 설정 대상이 될 수 없으므로 제외
+        if key in targets:
+            kept.append(row)
+    return kept, len(db_rows) - len(kept)
+
+
 def fetch_existing_apply_ids(bq_client):
     """BigQuery에 이미 있는 apply_id 집합을 반환합니다.
 
@@ -179,9 +214,12 @@ def main():
     credentials = Credentials.from_service_account_info(load_gcp_info(), scopes=BQ_SCOPES)
     bq_client = bigquery.Client(project=BQ_PROJECT, credentials=credentials)
 
-    course_codes = course_codes_to_extract(bq_client)
+    entries = registry.read_entries_or_raise(bq_client)
+    targets = db_extract_targets(entries)
+    course_codes = course_codes_to_extract(targets)
     logger.info("추출 과정 코드: %s", ", ".join(course_codes))
-    db_rows = fetch_from_db(env, course_codes)
+    db_rows, skipped = filter_db_rows(fetch_from_db(env, course_codes), targets)
+    logger.info("DB 추출 대상 기수 %d개, 비활성 기수 신청 %d건 제외", len(targets), skipped)
     existing = fetch_existing_apply_ids(bq_client)
     new_rows = [r for r in db_rows if r["apply_id"] not in existing]
     logger.info("BigQuery 기존 %d건, 새로 추가할 신청 %d건", len(existing), len(new_rows))

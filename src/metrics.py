@@ -56,7 +56,9 @@ TRANSFER_REASON_LABEL = "이관"
 # 서류 열에 들어가는 '검토 진행' 표기 (결과 아님)
 REVIEW_PENDING_TEXTS = {"지원서 검토 완료", "지원서 제출 완료"}
 
-UNCLASSIFIED = "미분류"
+# 유입 경로를 확인할 수 없는 지원자(채널 공란·미매핑 값·GA 매칭 실패)의 표시 이름
+# 과정 종류와 무관하게 전체 과정에 같은 이름을 씁니다.
+UNCLASSIFIED = "기타(유입경로 확인X)"
 
 
 def mark(value) -> str:
@@ -193,8 +195,11 @@ def prepare_applicants(df: pd.DataFrame) -> pd.DataFrame:
     later_evidence = interview.ne("") | (final == "O") | (paid == "O")
     out["누적_서류통과"] = (doc == "O") | ((doc != "X") & later_evidence)
     out["누적_인터뷰통과"] = (interview == "O") | (final == "O") | (paid == "O")
-    out["누적_최종합격"] = (final == "O") | (paid == "O")
-    out["누적_등록"] = paid == "O"
+    # 타 과정으로 옮겨 간 사람(사유 '이관' + '타 과정으로 이관' 기재)은 이 과정의 최종 합격·등록으로 세지 않습니다.
+    # 최종 입학 후 이관한 경우에도 이 과정 기준으로는 최종 합격이 아니기 때문입니다.
+    moved_out = (out["현재단계"] == STAGE_TRANSFERRED) & (out["타 과정으로 이관"].map(mark) != "")
+    out["누적_최종합격"] = ((final == "O") | (paid == "O")) & ~moved_out
+    out["누적_등록"] = (paid == "O") & ~moved_out
 
     # 서류·인터뷰 결과가 판정된 인원 (통과율 분모)
     out["서류결과확정"] = out["누적_서류통과"] | (doc == "X")
@@ -563,8 +568,8 @@ def build_rule_insights(current: dict, previous: dict, settings: dict) -> list:
                                  "결과 확정 후 통과율을 다시 확인", "진행 중 인원은 통과율 분모에서 빠지므로 품질 판단에 한계가 있음"))
 
     if current.get("missing_rate") is not None and current["missing_rate"] >= settings["missing_alert"]:
-        insights.append(_insight("주의", f"유입 경로 누락·미분류가 {current['missing_rate'] * 100:.0f}%입니다.",
-                                 f"미분류 {current.get('missing_count', 0)}건 / 지원 {current.get('applicants_total', 0)}건", current.get("applicants_total", 0),
+        insights.append(_insight("주의", f"유입 경로 누락·기타(유입경로 확인X)가 {current['missing_rate'] * 100:.0f}%입니다.",
+                                 f"기타(유입경로 확인X) {current.get('missing_count', 0)}건 / 지원 {current.get('applicants_total', 0)}건", current.get("applicants_total", 0),
                                  "2.2 시트 '유입 채널' 입력 누락 건을 정리", "미분류 건은 어떤 매체에도 포함되지 않음"))
 
     if current.get("data_latest") is not None and not current.get("complete", True):

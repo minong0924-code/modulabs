@@ -144,7 +144,10 @@ def load_actions_cached() -> pd.DataFrame:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_ad_sheet_range_cached(sheet_id: str):
-    """2.1 시트의 첫 날짜와 마지막 날짜를 읽습니다 (1시간 캐시). 모집 기간 범위와 모집 마감일 기본값으로 씁니다."""
+    """2.1 시트의 첫 날짜와 마지막 날짜를 읽습니다 (1시간 캐시). 모집 기간 범위와 모집 마감일 기본값으로 씁니다.
+
+    읽기에 실패하면 예외를 던져서 실패 결과가 1시간 동안 캐시되지 않도록 합니다.
+    """
     return get_ad_sheet_date_range(sheet_id)
 
 
@@ -354,7 +357,14 @@ selected_cohort = st.sidebar.selectbox(
 )
 setting = cohort_setting(selected_course_id, selected_cohort)
 # 2.1 시트의 첫 날짜·마지막 날짜: 모집 기간 범위이자 모집 마감일 기본값
-sheet_first, sheet_last = load_ad_sheet_range_cached(selected_course["cohorts"][selected_cohort]["sheet_id"].strip())
+try:
+    sheet_first, sheet_last = load_ad_sheet_range_cached(selected_course["cohorts"][selected_cohort]["sheet_id"].strip())
+except Exception as error:  # 날짜 범위는 부가 정보이므로 실패해도 화면은 계속 동작
+    logger.warning("2.1 시트 날짜 범위 조회 실패: %s", error)
+    hint = ("Google Sheets 분당 읽기 한도(429)를 넘었습니다. 1분쯤 뒤 사이드바의 '데이터 새로고침'을 눌러주세요."
+            if "429" in str(error) else "시트 공유 권한과 네트워크 상태를 확인해주세요.")
+    st.warning(f"2.1 시트 날짜 범위를 읽지 못했습니다: {error}\n\n{hint}")
+    sheet_first, sheet_last = None, None
 if setting["recruit_end"] is None and sheet_last:
     setting["recruit_end"] = pd.Timestamp(sheet_last)
     setting["recruit_end_source"] = "2.1 시트 최하단 일자"
@@ -935,7 +945,7 @@ def render_daily():
         st.caption(f"⚠️ 최근 일 지원 {int(latest['지원']):,}명으로 일별 CPA 변동이 큽니다.")
     unclassified_latest = int(latest["누락"])
     if unclassified_latest:
-        st.caption(f"🟠 유입 경로 누락·미분류 {unclassified_latest:,}명 ({fmt_pct(latest['누락 비율(%)'])})")
+        st.caption(f"🟠 기타(유입경로 확인X) {unclassified_latest:,}명 ({fmt_pct(latest['누락 비율(%)'])})")
 
     actions_all = load_actions_cached() if ACTION_LOG_SHEET_ID.strip() else pd.DataFrame()
     actions = filter_actions(actions_all, selected_course_id, selected_cohort) if not actions_all.empty else actions_all

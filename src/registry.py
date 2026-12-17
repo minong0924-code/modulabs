@@ -254,6 +254,24 @@ def read_entries(bq_client, table_id=None):
     return values_to_entries(values)
 
 
+def read_entries_or_raise(bq_client, table_id=None):
+    """배치용: 운영 설정을 읽고, 못 읽거나 비어 있으면 예외를 냅니다.
+
+    배치는 설정을 못 읽었을 때 정적 설정(전체 기수)으로 돌지 않고 멈춰야 합니다. 활성 기수만 처리하는 전제가 깨지기 때문입니다.
+
+    Args:
+        bq_client: bigquery.Client 객체
+        table_id: 테이블 ID (기본값: REGISTRY_TABLE_ID)
+
+    Returns:
+        항목 목록 (비어 있지 않음)
+    """
+    entries = read_entries(bq_client, table_id)
+    if not entries:
+        raise RuntimeError("운영 설정을 읽지 못했거나 비어 있어 실행을 중단합니다 (전체 기수 실행 방지)")
+    return entries
+
+
 def write_entries(bq_client, entries, table_id=None):
     """항목 목록으로 운영 설정 테이블을 통째로 바꿉니다 (WRITE_TRUNCATE).
 
