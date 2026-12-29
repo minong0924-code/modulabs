@@ -1135,7 +1135,8 @@ def register_cohort_dialog():
     cohort = st.number_input("기수", min_value=1, step=1, key="reg_cohort")
     url = st.text_input("시트 URL 또는 ID", key="reg_url")
     if st.button("시트 확인", key="reg_detect"):
-        client = get_sheets_client(readonly=True)
+        # get_sheets_client()는 인자를 받지 않고 항상 읽기 전용 스코프로 연결하므로 readonly 인자를 넘기지 않음
+        client = get_sheets_client()
         st.session_state["reg_layout"] = (registry.detect_sheet_layout(client, url) if client
                                           else {"ok": False, "sheet_id": "", "message": "Google 연결 정보가 없습니다"})
     layout = st.session_state.get("reg_layout")
